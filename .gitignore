@@ -14,3 +14,7 @@
 
 *:Zone.Identifier
 __pycache__/
+
+# The method itself stays private (local copies only)
+/BLUEPRINT.md
+/BLUEPRINT-ENTERPRISE.md
