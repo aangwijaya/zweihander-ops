@@ -7,8 +7,9 @@ Manual operator untuk membangun Zweihander dengan metode `BLUEPRINT-ENTERPRISE.m
 | Fase | Status |
 | --- | --- |
 | Phase 0: fondasi (dokumen ini, GLOSSARY, ADR) | Selesai |
-| Port `ops/` dari talent-scout dan adaptasi ke Rust | Selesai di kode; 251 test hijau. Image belum di-build |
-| Build image, wall check, supervised run pertama, pilot Sandbox, Verifier | Belum |
+| Port `ops/` dari talent-scout dan adaptasi ke Rust | Selesai; 252 test hijau |
+| Build image dan wall check | Selesai: 28/28 dinding lolos; cargo fetch lewat proxy, clippy, test, dan build musl jalan di Sandbox |
+| Token agent dan Claude, supervised run pertama, pilot, Verifier | Belum |
 | `automerge: [1]` | Belum |
 | Service dan label dispatch, GitHub Apps, contract-sync | Tidak dikerjakan (ADR 0010) |
 
@@ -92,7 +93,7 @@ cargo test
 
 ## Yang belum selesai
 
-1. **Build image dan wall check** (`ops/sandbox build`, `ops/run --check-sandbox`). Tag `rust:1.98.1-bookworm` baru akan terbukti ada saat build.
+1. ~~Build image dan wall check.~~ Sudah: `zweihander-zweihander` (3,05 GB) dan `zweihander-egress`. Semuanya, termasuk disk WSL, ada di drive D.
 2. ~~Di repo `zweihander`: aturan integration test, `.gitignore`, `AGENTS.md`.~~ Sudah (`4a9d49c`). Aturan sekarang ada di `AGENTS.md`, dan `CLAUDE.md` hanya berisi `@AGENTS.md`.
 3. **Supervised run pertama** pada satu Node M1 yang kecil, lalu pilot.
 
