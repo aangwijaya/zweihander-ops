@@ -1,0 +1,10 @@
+# The only hosts a sandbox can reach, through the egress proxy (ADR 0002). One exact host per line.
+# Adding a host is a reviewed change to this file; a refusal shows up in the node's egress log.
+# No documentation sites: facts are verified by the lead agent and reach workers as data (WORKFLOW.md).
+api.anthropic.com
+opencode.ai
+models.opencode.ai
+api.github.com
+github.com
+index.crates.io
+static.crates.io

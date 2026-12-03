@@ -1,16 +1,16 @@
 # WORKFLOW — Zweihander
 
-Manual operator untuk membangun Zweihander dengan metode `BLUEPRINT-ENTERPRISE.md` dalam mode lite (ADR 0003). Istilah mengikuti `GLOSSARY.md`. Scope produk mengikuti jalur portofolio di repo `zweihander` (ADR 0010 di sana): M1–M6 versi ramping, lalu M7.
+Manual operator untuk membangun Zweihander dengan metode `BLUEPRINT-ENTERPRISE.md` dalam mode lite (ADR 0010). Istilah mengikuti `GLOSSARY.md`. ADR 0002–0008 diwarisi apa adanya dari talent-scout karena kodenya juga diwarisi; ADR 0001, 0009, dan 0010 khusus untuk Zweihander. Scope produk mengikuti jalur portofolio di repo `zweihander` (ADR 0010 di sana): M1–M6 versi ramping, lalu M7.
 
 ## Status
 
 | Fase | Status |
 | --- | --- |
-| Phase 0: fondasi (dokumen ini, GLOSSARY, ADR) | Menunggu konfirmasi Human: peran, repo, `human_login` |
-| Port `ops/` dari talent-scout dan adaptasi ke Rust | Belum |
-| Gate, supervised run pertama, pilot Sandbox, Verifier | Belum |
+| Phase 0: fondasi (dokumen ini, GLOSSARY, ADR) | Selesai |
+| Port `ops/` dari talent-scout dan adaptasi ke Rust | Selesai di kode; 251 test hijau. Image belum di-build |
+| Build image, wall check, supervised run pertama, pilot Sandbox, Verifier | Belum |
 | `automerge: [1]` | Belum |
-| Service dan label dispatch, GitHub Apps, contract-sync | Tidak dikerjakan (ADR 0003) |
+| Service dan label dispatch, GitHub Apps, contract-sync | Tidak dikerjakan (ADR 0010) |
 
 ## Peran
 
@@ -34,13 +34,13 @@ Reviewer, Verifier, dan Lead agent memakai kuota Claude yang sama. Kalau kuota h
 
 `~/projects/zweihander` tetap menjadi checkout Human dan Lead agent untuk pekerjaan SPEC. Orchestrator hanya memakai `zweihander/` di sini beserta worktree di `wt/`.
 
-## Konfigurasi yang sudah diputuskan
+## Konfigurasi
 
-Nilai ini akan masuk ke `ops/tiers.yaml` saat `ops/` di-port.
+Semua nilai ada di `ops/tiers.yaml`, satu-satunya file konfigurasi. Ringkasannya:
 
 ```yaml
 integration_branch: dev
-automerge: [1]                 # Tier 2 setelah target terpenuhi (ADR 0003)
+automerge: [1]                 # Tier 2 setelah target terpenuhi (ADR 0010)
 opencode_model: opencode-go/deepseek-v4-pro   # dicek dengan `opencode models opencode-go`
 opencode_effort: high
 claude_model: claude-opus-5-5  # Reviewer dan Verifier
@@ -65,7 +65,7 @@ cargo test
 
 **Egress allowlist:** `api.anthropic.com`, `opencode.ai`, `models.opencode.ai`, `api.github.com`, `github.com`, `index.crates.io`, `static.crates.io`. Worker tidak diberi akses ke situs dokumentasi. Fakta yang harus diverifikasi ke sumber resmi (key config Coding Agent, nama class framework LLM App) dikerjakan Lead agent sebagai Node Tier 3, lalu dipakai Worker sebagai data.
 
-**Draf Tier** untuk repo `zweihander`:
+**Tier** untuk repo `zweihander` (`ops/tiers.yaml`, dijaga Policy test):
 
 - Tier 3:
   - aturan Coding Agent: `CLAUDE.md`, `AGENTS.md`, `.claude/*`, `.agents/*`, `.opencode/*`, `opencode.json`, `skills/*`, `skills-lock.json`;
@@ -77,25 +77,33 @@ cargo test
   - data dan atribusi terverifikasi: `crates/zwei-coding-agent/rules/coding-agents.toml`, `crates/zwei-code/rules/NOTICE-gitleaks`;
   - `LICENSE-*`.
 - Tier 1: `*.md`, `docs/*`, `crates/*/tests/*`.
-- Selalu diizinkan di luar Fence: `Cargo.lock`, `docs/LESSONS.md`.
+- Selalu diizinkan di luar Fence: `Cargo.lock`, `docs/LESSONS.md`. Perubahan yang hanya menyentuh `Cargo.lock` atau `.gitignore` tidak butuh pembuktian red.
 
-## Yang harus diadaptasi saat `ops/` di-port
+## Perbedaan dari talent-scout
 
-- `lib.py`: `REPOS = {"zweihander": "aangwijaya/zweihander"}`, `AGENTS = {"zweihander": "opencode"}`, `GREEN` dengan perintah cargo di atas, dan `CONTRACT_FILES = []`.
-- **Gate untuk Rust.** Unit test Rust ditulis di dalam file sumber (`#[cfg(test)]`), bukan di file `*_test.go` atau `*.test.ts`. Pemeriksaan "kode tanpa test" dan pembuktian red harus mengenali pola itu dan `crates/*/tests/`.
-- **Image Sandbox:**
-  - toolchain Rust di-pin, dengan `rustfmt`, `clippy`, dan target `x86_64-unknown-linux-musl`;
-  - compiler C untuk `aws-lc-rs` (dibutuhkan mulai M7/M9);
-  - OpenCode CLI dan Claude Code CLI.
-- **Warm cache:** `CARGO_HOME/registry` diisi dari `main`. `target/` dibuat per run, karena build Rust berat (pertimbangkan `sandbox_memory` di atas `6g` kalau `clippy --all-targets` kehabisan memori).
-- **Prompt:** ganti contoh Go/Svelte di `prompts/worker.md`, `review.md`, dan `verify.md` dengan aturan dari `CLAUDE.md` repo `zweihander`.
-- **`AGENTS.md` di repo `zweihander`:** berisi aturan yang sama dengan `CLAUDE.md`, ditambah Gate yang gagal kalau isi keduanya berbeda.
+- **Satu repo app** (`lib.REPOS`), dikerjakan OpenCode. Claude menjadi Reviewer dan Verifier, jadi tidak ada model yang menilai kodenya sendiri. Kode `ops/` tetap mendukung banyak repo, dan test-nya memakai dua repo palsu (`client`, `server`) supaya jalur itu tetap teruji.
+- **Gate untuk Rust.** Bukti sebuah Node adalah integration test di `crates/<crate>/tests/*.rs` beserta fixture di `crates/<crate>/tests/fixtures/`. Keduanya diletakkan di atas commit base dan harus gagal di sana. Unit test di dalam `src/` boleh, tetapi tidak dihitung sebagai bukti, karena tidak bisa dipisahkan dari kodenya.
+- **Secret di fixture.** Zweihander adalah pemindai secret, jadi fixture-nya memang berisi nilai berbentuk secret. Gate hanya menerimanya di `crates/*/tests/fixtures/` dan kalau nilainya ditandai palsu (`EXAMPLE`, `FAKE`, `DUMMY`). Di luar fixture, tanda itu tidak berlaku.
+- **Sandbox Rust.** Image `zweihander` memakai Rust 1.98.1 (sama dengan host) plus `rustfmt`, `clippy`, target musl, dan `gcc`. `CARGO_HOME` per run ada di `/tmp`. `~/.cargo` milik host tidak pernah di-mount karena menyimpan token crates.io. `target/` tetap di worktree (disk), bukan di tmpfs.
+- **Warm cache:** `ops/sandbox warm` mengisi `CARGO_HOME` dan `target/` dari `main` (ADR 0005). Sebelum Release pertama, `main` belum punya `Cargo.toml`, jadi setiap run masih mengunduh dan meng-compile dari nol.
+- **Nama:** image `zweihander-*`, network `zw-sandbox`, proxy `zw-egress`, container `zw-*`, ledger `~/.local/state/zweihander-ops`. Kedua control plane bisa jalan di mesin yang sama.
+- **Dibuang:** `contract-sync`, `.env` untuk agent, dan pengecekan live gate atau migrasi di Release. Diganti dengan pengingat Release untuk perubahan Host Scanner dan format Report atau Fingerprint.
+
+## Yang belum selesai
+
+1. **Build image dan wall check** (`ops/sandbox build`, `ops/run --check-sandbox`). Tag `rust:1.98.1-bookworm` baru akan terbukti ada saat build.
+2. **Di repo `zweihander`** (Tier 3, jadi Human yang me-merge):
+   - aturan integration test di atas masuk ke `CLAUDE.md`;
+   - `.gitignore` dengan `/target`;
+   - cek apakah OpenCode membaca `CLAUDE.md` kalau `AGENTS.md` tidak ada. Kalau tidak, tambahkan `AGENTS.md` yang isinya sama.
+3. **Supervised run pertama** pada satu Node M1 yang kecil, lalu pilot.
 
 ## Setup yang hanya bisa dilakukan Human
 
-1. Buat repo GitHub `aangwijaya/zweihander-ops`, lalu push repo ini.
-2. Di `aangwijaya/zweihander`, jadikan `dev` sebagai default branch. Buat ruleset `prod` untuk `main` (PR dengan 1 approval dan check wajib) dan `integration` untuk `dev` (check wajib, tanpa force push).
-3. Token agent fine-grained untuk `aangwijaya/zweihander` saja, dengan akses Issues read/write dan Metadata read. Simpan tanpa echo ke `ops/env/agent.gh-token` dengan mode 600.
-4. Token Claude dari `claude setup-token`, disimpan dengan cara yang sama.
-5. Pastikan OpenCode Go punya batas pengeluaran dan tidak ada top-up otomatis.
-6. Pasang Podman rootless, lalu jalankan `ops/sandbox build` dan `ops/run --check-sandbox` setelah `ops/` di-port.
+1. ~~Buat repo GitHub `aangwijaya/zweihander-ops`, lalu push repo ini.~~ Sudah.
+2. Clone repo app ke dalam control plane: `git clone git@github.com:aangwijaya/zweihander.git zweihander`.
+3. Di `aangwijaya/zweihander`, jadikan `dev` sebagai default branch. Buat ruleset `prod` untuk `main` (PR dengan 1 approval dan check wajib) dan `integration` untuk `dev` (check wajib, tanpa force push).
+4. Token agent fine-grained untuk `aangwijaya/zweihander` saja, dengan akses Issues read/write dan Metadata read. Simpan tanpa echo: `mkdir -p ops/env && read -rs T && printf '%s' "$T" > ops/env/agent.gh-token && chmod 600 ops/env/agent.gh-token && unset T`.
+5. Token Claude dari `claude setup-token`, disimpan dengan cara yang sama.
+6. Pastikan OpenCode Go punya batas pengeluaran dan tidak ada top-up otomatis.
+7. Podman rootless sudah terpasang (5.7.0). Jalankan `ops/sandbox build`, lalu `ops/run --check-sandbox`.

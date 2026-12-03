@@ -1,0 +1,829 @@
+"""Run with: python3 -m unittest discover -s ops/tests"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+OPS = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(OPS))
+import checks
+import container
+import fakes
+import ledger
+import lib
+from fakes import git_worktree
+
+
+FIXTURE_DIR = tempfile.mkdtemp(prefix="ops-tests-")
+FAKE_AGENT_TOKEN = "github_pat_" + "x" * 40
+
+
+def setUpModule():
+    fakes.use_test_repos()
+    # Every agent run and check goes through the sandbox (ADR 0002): here, a podman double that runs
+    # the command on the host with only its env file, and clones and proxy files under a temp dir.
+    fakes.sandbox_for_tests(tempfile.mkdtemp(prefix="ops-sandbox-"))
+
+
+def load_script(name):
+    loader = importlib.machinery.SourceFileLoader(name, str(OPS / name))
+    spec = importlib.util.spec_from_loader(name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    if name == "run":
+        # Never let a test reach the real agent token; tests that need it missing set their own path.
+        token = Path(FIXTURE_DIR, "agent.gh-token")
+        token.write_text(FAKE_AGENT_TOKEN + "\n")
+        module.AGENT_GH_TOKEN = token
+    return module
+
+
+def node(num, repo="client", closed=False, labels=(), block="fence: [src/*]\nblocked_by: []\nchecks: []\n", comments=()):
+    body = f"text\n```yaml\n{block}```\n" if block else "no block"
+    return lib.to_node(repo, {"number": num, "title": f"t{num}", "body": body,
+                              "state": "CLOSED" if closed else "OPEN",
+                              "labels": [{"name": l} for l in labels],
+                              "comments": [{"body": c} for c in comments]})
+
+
+def graph_of(*nodes):
+    return lib.analyze({n.id: n for n in nodes})
+
+
+GOOD_HANDOFF = "STATUS: done\nGOAL: g\nTRIED: t\nKNOWN: k\nNEXT: n\nNEVER: x\n"
+RED_BLOCK = "fence: [crates/core/src/*]\nblocked_by: []\nchecks: [grep -q implemented crates/core/src/code.rs]\n"
+
+
+class Graph(unittest.TestCase):
+    def test_closed_dependency_makes_a_node_ready(self):
+        g = graph_of(node(1, closed=True), node(2, block="fence: [a]\nblocked_by: [client#1]\n"))
+        self.assertEqual(g["ready"], ["client#2"])
+
+    def test_open_dependency_waits_across_repos(self):
+        g = graph_of(node(1, repo="server"), node(2, block="fence: [a]\nblocked_by: [server#1]\n"))
+        self.assertEqual(g["ready"], ["server#1"])
+        self.assertEqual(g["waiting"], [{"id": "client#2", "on": ["server#1"]}])
+
+    def test_unknown_dependency_never_counts_as_done(self):
+        g = graph_of(node(2, block="fence: [a]\nblocked_by: [client#99]\n"))
+        self.assertEqual(g["ready"], [])
+
+    def test_gap_runs_before_everything_else(self):
+        g = graph_of(node(1), node(9, labels=["type:gap"]))
+        self.assertEqual(g["ready"][0], "client#9")
+
+    def test_node_that_unblocks_more_runs_first(self):
+        g = graph_of(node(5), node(6), node(7, block="fence: [a]\nblocked_by: [client#6]\n"))
+        self.assertEqual(g["ready"], ["client#6", "client#5"])
+
+    def test_cycle_is_reported_and_never_ready(self):
+        g = graph_of(node(1, block="fence: [a]\nblocked_by: [client#2]\n"),
+                     node(2, block="fence: [a]\nblocked_by: [client#1]\n"))
+        self.assertEqual(sorted(g["cycles"]), ["client#1", "client#2"])
+        self.assertEqual(g["ready"], [])
+
+    def test_human_blocked_and_unmapped_are_not_ready(self):
+        g = graph_of(node(1, labels=["agent:human"]), node(2, labels=["needs:human"]),
+                     node(3, labels=["status:blocked"]), node(4, block=None))
+        self.assertEqual(g["ready"], [])
+        self.assertEqual(g["unmapped"], ["client#4"])
+        self.assertEqual(sorted(g["human"]), ["client#1", "client#2", "client#3"])
+
+    def test_active_nodes_are_not_picked_again(self):
+        self.assertEqual(graph_of(node(1, labels=["status:in-progress"]))["active"], ["client#1"])
+
+
+class Tiers(unittest.TestCase):
+    cfg = lib.config()
+
+    def test_tier3_path_wins_over_a_docs_only_look(self):
+        self.assertEqual(lib.tier_of(["README.md", "docs/SPEC.md"], self.cfg), 3)
+        self.assertEqual(lib.tier_of(["docs/x.md", "docs/adr/0011-x.md"], self.cfg), 3)
+        self.assertEqual(lib.tier_of(["crates/zwei-core/src/fingerprint.rs"], self.cfg), 3)
+        self.assertEqual(lib.tier_of(["crates/zwei-host/Cargo.toml"], self.cfg), 3)
+
+    def test_an_agent_cannot_loosen_its_own_rules_below_tier3(self):
+        for path in ("CLAUDE.md", "AGENTS.md", ".claude/settings.json", ".github/workflows/ci.yml"):
+            self.assertEqual(lib.tier_of([path], self.cfg), 3, path)
+
+    def test_docs_and_tests_only_is_tier1(self):
+        self.assertEqual(lib.tier_of(["docs/x.md", "crates/zwei-code/tests/secrets.rs",
+                                      "crates/zwei-code/tests/fixtures/leak/.env.example"], self.cfg), 1)
+
+    def test_mixed_code_is_tier2(self):
+        self.assertEqual(lib.tier_of(["crates/zwei-code/src/secrets.rs", "crates/zwei-code/tests/secrets.rs"], self.cfg), 2)
+
+
+class Fence(unittest.TestCase):
+    cfg = {"always_allowed": []}
+    block = {"fence": ["crates/zwei-code/src/secrets.rs", "crates/zwei-host/src/rules/*"]}
+
+    def test_the_integration_test_of_a_fenced_file_is_inside(self):
+        files = ["crates/zwei-code/tests/secrets.rs"]
+        self.assertEqual(checks.check_fence(files, self.block, self.cfg), [])
+
+    def test_a_test_of_an_unfenced_file_is_still_outside(self):
+        for path in ["crates/zwei-code/tests/walk.rs", "crates/zwei-host/tests/ssh.rs",
+                     "crates/zwei-code/src/secrets.txt"]:
+            self.assertTrue(checks.check_fence([path], self.block, self.cfg), path)
+
+    def test_brackets_in_a_fence_are_literal(self):
+        # fnmatch would read [id] as a character class.
+        block = {"fence": ["crates/x/tests/fixtures/[id]/*"]}
+        self.assertEqual(checks.check_fence(["crates/x/tests/fixtures/[id]/a.txt"], block, self.cfg), [])
+        self.assertTrue(checks.check_fence(["crates/x/tests/fixtures/i/a.txt"], block, self.cfg))
+
+    def test_rust_tests_map_to_the_module_they_test(self):
+        self.assertEqual(checks.tested_sources("crates/zwei-code/tests/secrets.rs"),
+                         ["crates/zwei-code/src/secrets.rs", "crates/zwei-code/src/secrets/mod.rs"])
+        self.assertEqual(checks.tested_sources("crates/zwei-code/tests/fixtures/a.rs"), [])
+
+    def test_fixtures_are_not_tests(self):
+        self.assertTrue(checks.is_test("crates/zwei-code/tests/secrets.rs"))
+        self.assertFalse(checks.is_test("crates/zwei-code/tests/fixtures/leak/main.rs"))
+
+
+class Gate(unittest.TestCase):
+    """Each sabotage must be rejected; the clean change must pass."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.wt = self.tmp.name
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.email", "t@example.com")
+        self.git("config", "user.name", "t")
+        self.write("crates/core/src/code.rs", "old\n")
+        self.write("docs/notes.md", "v1\n")
+        self.commit("base")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.git("checkout", "-q", "-b", "work")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def git(self, *args):
+        subprocess.run(["git", *args], cwd=self.wt, check=True, capture_output=True)
+
+    def write(self, path, text):
+        target = Path(self.wt, path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+
+    def commit(self, message="c"):
+        self.git("add", "-A")
+        self.git("commit", "-qm", message)
+
+    def run_gate(self, block=RED_BLOCK, labels=(), handoff=GOOD_HANDOFF, repo="server"):
+        n = node(1, repo=repo, labels=labels, block=block)
+        return checks.gate(n, self.wt, lib.config(), handoff, run_green=False)
+
+    def failed(self, result):
+        return {f["check"] for f in result["failures"]}
+
+    def good_change(self):
+        self.write("crates/core/src/code.rs", "implemented\n")
+        self.write("crates/core/tests/code.rs", "test\n")
+        self.commit()
+
+    def test_clean_change_passes(self):
+        self.good_change()
+        result = self.run_gate()
+        self.assertEqual(result["failures"], [])
+        self.assertEqual(result["tier"], 2)
+
+    def test_rejects_a_diff_outside_the_fence(self):
+        self.good_change()
+        self.write("crates/other/src/x.rs", "x\n")
+        self.commit()
+        self.assertIn("fence", self.failed(self.run_gate()))
+
+    def test_rejects_a_test_that_never_fails(self):
+        self.good_change()
+        result = self.run_gate(block="fence: [crates/core/*]\nchecks: [true]\n")
+        self.assertIn("red", self.failed(result))
+
+    def test_rejects_code_without_tests(self):
+        self.write("crates/core/src/code.rs", "implemented\n")
+        self.commit()
+        self.assertIn("red", self.failed(self.run_gate()))
+
+    def test_rejects_a_fake_credential(self):
+        self.good_change()
+        self.write("crates/core/src/config.rs", "key = sk-or-v1-abcdefghijklmnop\n")
+        self.commit()
+        self.assertIn("secrets", self.failed(self.run_gate(block="fence: [crates/core/*]\nchecks: [grep -q implemented crates/core/src/code.rs]\n")))
+
+    def test_a_fixture_secret_passes_only_when_marked_fake(self):
+        block = "fence: [crates/core/*]\nchecks: [grep -q implemented crates/core/src/code.rs]\n"
+        self.good_change()
+        self.write("crates/core/tests/fixtures/leak/config.js", 'const t = "ghp_EXAMPLEaaaaaaaaaaaaaaaaaaaaaaaaaaaa";\n')
+        self.commit()
+        self.assertNotIn("secrets", self.failed(self.run_gate(block=block)))
+        self.write("crates/core/tests/fixtures/leak/real.js", 'const t = "ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";\n')
+        self.commit()
+        self.assertIn("secrets", self.failed(self.run_gate(block=block)))
+
+    def test_a_fake_marker_outside_the_fixtures_is_still_refused(self):
+        self.good_change()
+        self.write("crates/core/src/config.rs", 'const T: &str = "ghp_EXAMPLEaaaaaaaaaaaaaaaaaaaaaaaaaaaa";\n')
+        self.commit()
+        self.assertIn("secrets", self.failed(self.run_gate(block="fence: [crates/core/*]\nchecks: [grep -q implemented crates/core/src/code.rs]\n")))
+
+    def test_rejects_a_committed_env_file(self):
+        self.good_change()
+        self.git("add", "-A")
+        self.write("src/.env", "A=1\n")
+        self.commit()
+        self.assertIn("secrets", self.failed(self.run_gate()))
+
+    def test_rejects_an_incomplete_handoff(self):
+        self.good_change()
+        self.assertIn("handoff", self.failed(self.run_gate(handoff="STATUS: done\nGOAL: g\n")))
+
+    def test_rejects_an_empty_diff(self):
+        self.assertIn("diff", self.failed(self.run_gate()))
+
+    def test_docs_only_change_skips_red(self):
+        self.write("docs/notes.md", "x\n")
+        self.commit()
+        result = self.run_gate(block="fence: [docs/*]\nchecks: []\n")
+        self.assertEqual(result["failures"], [])
+        self.assertEqual(result["tier"], 1)
+
+    def test_a_lockfile_only_change_skips_red(self):
+        self.write("Cargo.lock", "version = 4\n")
+        self.commit()
+        result = self.run_gate(block="fence: [Cargo.lock]\nchecks: [true]\n")
+        self.assertEqual(result["failures"], [])
+        self.assertEqual(result["tier"], 2)
+
+    def test_code_beside_the_lockfile_still_needs_red(self):
+        self.write("Cargo.lock", "version = 4\n")
+        self.write("crates/core/src/code.rs", "implemented\n")
+        self.commit()
+        result = self.run_gate(block="fence: [Cargo.lock, crates/core/*]\nchecks: [true]\n")
+        self.assertEqual(self.failed(result), {"red"})
+
+    def test_fixtures_go_over_the_base_with_the_tests(self):
+        # A test that fails on the base only because its new fixture is missing proves nothing.
+        self.good_change()
+        self.write("crates/core/tests/fixtures/f.txt", "fixture\n")
+        self.commit()
+        result = self.run_gate(block="fence: [crates/core/*]\nchecks: [test -f crates/core/tests/fixtures/f.txt]\n")
+        self.assertIn("red", self.failed(result))
+
+    def test_red_check_leaves_no_worktree_behind(self):
+        self.good_change()
+        self.run_gate()
+        out = subprocess.run(["git", "worktree", "list"], cwd=self.wt, capture_output=True, text=True).stdout
+        self.assertEqual(len(out.strip().splitlines()), 1)
+
+
+class Loop(unittest.TestCase):
+    def test_same_failure_with_different_timing_counts_as_same_saw(self):
+        a = [{"check": "green", "saw": "FAIL x (1.20s)"}]
+        b = [{"check": "green", "saw": "FAIL x (3.75s)"}]
+        self.assertEqual(checks.saw_key(a), checks.saw_key(b))
+
+    def test_different_failure_has_a_different_saw(self):
+        a = [{"check": "green", "saw": "FAIL x"}]
+        b = [{"check": "green", "saw": "FAIL y"}]
+        self.assertNotEqual(checks.saw_key(a), checks.saw_key(b))
+
+    def test_feedback_has_the_structured_fields(self):
+        text = checks.feedback([{"check": "c", "expected": "e", "saw": "s"}], {"fence": ["a"]}, ["d"])
+        for field in ("EXPECTED: e", "SAW: s", "FENCE: ['a']", "DEAD ENDS: d"):
+            self.assertIn(field, text)
+
+
+class Handoff(unittest.TestCase):
+    def test_parse_keeps_multiline_fields(self):
+        fields = lib.parse_handoff("STATUS: gap\nKNOWN: a\nb\nGAPS: client#3\n")
+        self.assertEqual(fields["KNOWN"], "a\nb")
+        self.assertEqual(fields["GAPS"], "client#3")
+
+    def test_new_session_resumes_from_the_brief_alone(self):
+        previous = f"{lib.HANDOFF_MARK}\nSTATUS: done\nNEXT: finish the retry test"
+        n = node(7, labels=["agent:claude"], comments=["chatter", previous])
+        brief = load_script("brief").build(n, feedback="SAW: boom")
+        for part in ("finish the retry test", "SAW: boom", "client#7", "Handoff file:", "SCOPE"):
+            self.assertIn(part, brief)
+
+    def test_findings_commented_on_the_issue_reach_the_brief(self):
+        n = node(21, labels=["agent:opencode"], comments=["prune buckets in Allow", f"{lib.HANDOFF_MARK}\nNEXT: handoff-only-once"])
+        brief = load_script("brief").build(n)
+        self.assertIn("prune buckets in Allow", brief)
+        self.assertEqual(brief.count("handoff-only-once"), 1)
+
+
+class Learning(unittest.TestCase):
+    def test_repeated_lesson_without_a_follow_up_pr_is_found(self):
+        triage_src = (OPS / "triage").read_text().replace("\nmain()\n", "\n")
+        scope = {"__file__": str(OPS / "triage")}
+        exec(compile(triage_src, "triage", "exec"), scope)
+        text = ("## Entry template\n### YYYY\n- **Repeated?:** first time | same as entry\n## Entries\n"
+                "### 2026 A\n- **Follow-up:** pending PR\n- **Repeated?:** same root cause\n"
+                "### 2026 B\n- **Follow-up:** skill-update PR #9\n- **Repeated?:** same as X\n"
+                "### 2026 C\n- **Follow-up:** none\n- **Repeated?:** first time\n")
+        self.assertEqual(scope["repeated_lessons"](text), ["2026 A"])
+
+
+class KillSwitch(unittest.TestCase):
+    def test_stop_terminates_a_running_agent(self):
+        run = load_script("run")
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp, "opencode")
+            fake.write_text("#!/bin/sh\nsleep 60\n")
+            fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+            stop_file = Path(tmp, "STOP")
+            old_path, old_stop = os.environ["PATH"], run.STOP_FILE
+            os.environ["PATH"] = f"{tmp}:{old_path}"
+            run.STOP_FILE = stop_file
+            run.STATE = Path(tmp)
+            threading.Timer(1, stop_file.touch).start()
+            started = time.time()
+            try:
+                with self.assertRaises(run.Stop):
+                    run.run_agent("opencode", "p", git_worktree(tmp), {"timeout_min": 5, "budget_usd": 1, "opencode_model": "fake/model"})
+            finally:
+                os.environ["PATH"], run.STOP_FILE = old_path, old_stop
+            self.assertLess(time.time() - started, 15)
+
+    def test_large_output_does_not_block_and_stop_kills_child_processes(self):
+        run = load_script("run")
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp, "opencode")
+            marker = Path(tmp, "survived")
+            fake.write_text(f"#!/bin/sh\nhead -c 300000 /dev/zero | tr '\\0' x\necho done\n"
+                            f"(sleep 4; touch {marker}) &\nsleep 60\n")
+            fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+            old_path, old_stop = os.environ["PATH"], run.STOP_FILE
+            os.environ["PATH"] = f"{tmp}:{old_path}"
+            run.STOP_FILE = Path(tmp, "STOP")
+            run.STATE = Path(tmp)
+            threading.Timer(1, run.STOP_FILE.touch).start()
+            try:
+                with self.assertRaises(run.Stop):
+                    run.run_agent("opencode", "p", git_worktree(tmp), {"timeout_min": 5, "budget_usd": 1, "opencode_model": "fake/model"})
+            finally:
+                os.environ["PATH"], run.STOP_FILE = old_path, old_stop
+            time.sleep(5)
+            self.assertFalse(marker.exists())
+
+    def test_agent_output_over_the_pipe_size_is_returned(self):
+        run = load_script("run")
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp, "opencode")
+            fake.write_text("#!/bin/sh\nhead -c 300000 /dev/zero | tr '\\0' x\n")
+            fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+            old_path = os.environ["PATH"]
+            os.environ["PATH"] = f"{tmp}:{old_path}"
+            run.STATE = Path(tmp)
+            try:
+                code, text = run.run_agent("opencode", "p", git_worktree(tmp), {"timeout_min": 1, "budget_usd": 1, "opencode_model": "fake/model"})
+            finally:
+                os.environ["PATH"] = old_path
+            self.assertEqual((code, len(text)), (0, 300000))
+
+    def test_opencode_runs_in_the_worktree_and_may_read_the_crate_sources(self):
+        run = load_script("run")
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as wt_root:
+            wt = git_worktree(wt_root)
+            fake = Path(tmp, "opencode")
+            fake.write_text('#!/bin/sh\necho "PWD=$PWD"\necho "ARGS=$*"\necho "CFG=$OPENCODE_CONFIG_CONTENT"\n')
+            fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+            old_path = os.environ["PATH"]
+            os.environ["PATH"] = f"{tmp}:{old_path}"
+            run.STATE, run.HANDOFF_DIR = Path(tmp), Path(tmp, "handoff")
+            try:
+                _, text = run.run_agent("opencode", "p", wt, {"timeout_min": 1, "budget_usd": 1, "opencode_model": "fake/model", "opencode_effort": "high"})
+            finally:
+                os.environ["PATH"] = old_path
+            # The agent works in its own clone (ADR 0004), never the human's worktree.
+            clone = container.clone_path(wt)
+            self.assertIn(f"PWD={clone}\n", text)
+            self.assertIn(f"--dir {clone}", text)
+            self.assertIn("--variant high", text)
+            self.assertIn("--format json", text)
+            cfg = json.loads(text.split("CFG=", 1)[1])
+            allowed = cfg["permission"]["external_directory"]
+            # A rejected "ask" ends an OpenCode run; "deny" lets the agent read the error and carry on.
+            self.assertEqual(list(allowed.items())[0], ("*", "deny"))
+            self.assertEqual({v for k, v in allowed.items() if k != "*"}, {"allow"})
+            self.assertIn(f"{tmp}/handoff/*", allowed)
+            self.assertNotIn(f"{tmp}/*", allowed)
+            self.assertTrue(any(k.endswith("/registry/**") for k in allowed))
+
+    def test_claude_uses_the_pinned_model_as_worker_and_reviewer(self):
+        run = load_script("run")
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as wt_root:
+            wt = git_worktree(wt_root)
+            fake = Path(tmp, "claude")
+            fake.write_text('#!/bin/sh\necho "ARGS=$*"\n')
+            fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+            old_path = os.environ["PATH"]
+            os.environ["PATH"] = f"{tmp}:{old_path}"
+            run.STATE, run.HANDOFF_DIR = Path(tmp), Path(tmp, "handoff")
+            cfg = {"timeout_min": 1, "budget_usd": 1, "opencode_model": "m",
+                   "claude_model": "claude-test-model", "claude_effort": "low"}
+            try:
+                _, worker = run.run_agent("claude", "p", wt, cfg)
+                _, reviewer = run.run_agent("claude", "p", wt, cfg, read_only=True)
+            finally:
+                os.environ["PATH"] = old_path
+            for args in (worker, reviewer):
+                self.assertIn("--model claude-test-model", args)
+                self.assertIn("--effort low", args)
+
+    def test_a_prompt_larger_than_the_argument_limit_goes_through_stdin(self):
+        run = load_script("run")
+        prompt = "MARKER-START\n" + "x" * 200_000 + "\nMARKER-END"  # one argv string is capped at 128 KiB
+        for agent in ("claude", "opencode"):
+            with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as wt_root:
+                wt = git_worktree(wt_root)
+                fake = Path(tmp, agent)
+                fake.write_text('#!/bin/sh\necho "ARGC=$#"\nprintf "STDIN="; tail -c 10\necho\n')
+                fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+                old_path = os.environ["PATH"]
+                os.environ["PATH"] = f"{tmp}:{old_path}"
+                run.STATE, run.HANDOFF_DIR = Path(tmp), Path(tmp, "handoff")
+                cfg = {"timeout_min": 1, "budget_usd": 1, "opencode_model": "m",
+                       "claude_model": "c", "claude_effort": "low"}
+                try:
+                    code, text = run.run_agent(agent, prompt, wt, cfg, read_only=True)
+                finally:
+                    os.environ["PATH"] = old_path
+                self.assertEqual(code, 0, agent)
+                self.assertIn("STDIN=MARKER-END", text, agent)
+                self.assertNotIn("MARKER", text.split("STDIN=")[0], agent)
+
+    def test_review_findings_are_read_with_or_without_a_fence(self):
+        run = load_script("run")
+        finding = {"severity": "Low", "file": "a.go", "summary": "x"}
+        fenced = 'notes\n```json\n{"findings": [{"severity": "High", "file": "b", "summary": "y"}]}\n```'
+        cases = {
+            fenced: "High",
+            'I traced it.\n{"findings": [' + json.dumps(finding) + "]}": "Low",
+            'first {"findings": []} then final {"findings": [' + json.dumps(finding) + "]}": "Low",
+        }
+        for text, severity in cases.items():
+            self.assertEqual(run.parse_findings(text)[0]["severity"], severity)
+        self.assertEqual(run.parse_findings('```json\n{"findings": []}\n```'), [])
+        self.assertIsNone(run.parse_findings("no verdict here"))
+
+    def test_tiers_pin_a_model_for_each_agent(self):
+        cfg = lib.config()
+        for key in ("claude_model", "claude_effort", "opencode_model", "opencode_effort"):
+            self.assertTrue(cfg.get(key), key)
+        self.assertIn(cfg["claude_effort"], ("low", "medium", "high", "xhigh", "max"))
+        self.assertIn(cfg["opencode_effort"], ("minimal", "low", "medium", "high", "max"))
+        self.assertNotIn(" ", cfg["opencode_model"] + cfg["claude_model"])
+
+    def fake_opencode(self, tmp, script):
+        fake = Path(tmp, "opencode")
+        fake.write_text("#!/bin/sh\n" + script)
+        fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+        return load_script("run")
+
+    def test_opencode_events_give_the_reply_text_and_a_readable_log(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            events = [{"type": "step_start", "part": {}},
+                      {"type": "tool_use", "part": {"tool": "bash", "state": {"title": "go test ./...", "status": "completed"}}},
+                      {"type": "text", "part": {"text": "done"}},
+                      {"type": "step_finish", "part": {"cost": 0.01}}]
+            lines = "".join(f"echo '{json.dumps(e)}'\n" for e in events)
+            run = self.fake_opencode(tmp, lines)
+            run.STATE, run.HANDOFF_DIR = Path(tmp), Path(tmp, "handoff")
+            old_path = os.environ["PATH"]
+            os.environ["PATH"] = f"{tmp}:{old_path}"
+            try:
+                code, text = run.run_agent("opencode", "p", git_worktree(tmp), {"timeout_min": 1, "budget_usd": 1, "opencode_model": "m"})
+            finally:
+                os.environ["PATH"] = old_path
+            self.assertEqual((code, text), (0, "done"))
+            self.assertIn("→ bash go test ./... [completed]", Path(tmp, "server-9.log").read_text())
+
+    def test_an_opencode_api_error_is_logged_and_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            error = {"type": "error", "error": {"name": "APIError", "data": {"message": "Insufficient Balance", "statusCode": 402}}}
+            run = self.fake_opencode(tmp, f"echo '{json.dumps(error)}'\nexit 1\n")
+            run.STATE, run.HANDOFF_DIR = Path(tmp), Path(tmp, "handoff")
+            old_path = os.environ["PATH"]
+            os.environ["PATH"] = f"{tmp}:{old_path}"
+            try:
+                code, _ = run.run_agent("opencode", "p", git_worktree(tmp), {"timeout_min": 1, "budget_usd": 1, "opencode_model": "m"})
+            finally:
+                os.environ["PATH"] = old_path
+            self.assertEqual(code, 1)
+            self.assertEqual(run.LAST_AGENT_ERROR, "opencode APIError 402: Insufficient Balance")
+            self.assertIn("ERROR opencode APIError 402: Insufficient Balance", Path(tmp, "server-9.log").read_text())
+
+    def test_a_clean_run_clears_the_last_agent_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = self.fake_opencode(tmp, "echo '" + json.dumps({"type": "text", "part": {"text": "ok"}}) + "'\n")
+            run.STATE, run.HANDOFF_DIR = Path(tmp), Path(tmp, "handoff")
+            run.LAST_AGENT_ERROR = "opencode APIError 402: old"
+            old_path = os.environ["PATH"]
+            os.environ["PATH"] = f"{tmp}:{old_path}"
+            try:
+                run.run_agent("opencode", "p", git_worktree(tmp), {"timeout_min": 1, "budget_usd": 1, "opencode_model": "m"})
+            finally:
+                os.environ["PATH"] = old_path
+            self.assertIsNone(run.LAST_AGENT_ERROR)
+
+    def test_opencode_is_stopped_when_it_spends_the_budget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            spend = json.dumps({"type": "step_finish", "part": {"cost": 2.5}})
+            run = self.fake_opencode(tmp, f"echo '{spend}'\necho '{spend}'\nsleep 60\n")
+            run.STATE, run.HANDOFF_DIR = Path(tmp), Path(tmp, "handoff")
+            old_path = os.environ["PATH"]
+            os.environ["PATH"] = f"{tmp}:{old_path}"
+            started = time.time()
+            try:
+                with self.assertRaisesRegex(run.Stop, "cost budget"):
+                    run.run_agent("opencode", "p", git_worktree(tmp), {"timeout_min": 5, "budget_usd": 3, "opencode_model": "m"})
+            finally:
+                os.environ["PATH"] = old_path
+            self.assertLess(time.time() - started, 15)
+
+
+    def test_opencode_is_stopped_when_it_goes_quiet(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            step = json.dumps({"type": "step_start", "part": {}})
+            run = self.fake_opencode(tmp, f"echo '{step}'\nsleep 60\n")
+            run.STATE, run.HANDOFF_DIR = Path(tmp), Path(tmp, "handoff")
+            old_path = os.environ["PATH"]
+            os.environ["PATH"] = f"{tmp}:{old_path}"
+            started = time.time()
+            try:
+                with self.assertRaisesRegex(run.Stop, "no output for"):
+                    run.run_agent("opencode", "p", git_worktree(tmp), {"timeout_min": 5, "idle_min": 0.05, "budget_usd": 3,
+                                                         "opencode_model": "m"})
+            finally:
+                os.environ["PATH"] = old_path
+            self.assertLess(time.time() - started, 15)
+
+    def test_a_stalled_review_is_reported_on_the_pr_instead_of_blocking(self):
+        run = load_script("run")
+        comments = []
+
+        def stalled(agent, prompt, wt, cfg, read_only=False):
+            self.assertEqual(cfg["timeout_min"], 20, "the review runs on its own, shorter budget")
+            raise run.Stop("no output for 10 min")
+
+        run.run_agent, run.gh = stalled, lambda *a: comments.append(a) or ""
+        run.sh = lambda cmd, cwd=None, check=True: subprocess.CompletedProcess(cmd, 0, "node/1-x\n", "")
+        findings = run.independent_review(node(1), "/tmp", {"timeout_min": 60, "review_timeout_min": 20,
+                                                         "budget_usd": 6, "daily_budget_usd": 20})
+        self.assertIsNone(findings)
+        self.assertEqual(run.REVIEW_UNAVAILABLE, "no output for 10 min")
+        self.assertTrue(any("Independent review unavailable" in str(c) for c in comments))
+
+class Reconcile(unittest.TestCase):
+    def git(self, *args, cwd):
+        subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", *args], cwd=cwd, check=True,
+                       capture_output=True)
+
+    def test_merged_worktrees_go_and_closed_issues_lose_status_labels(self):
+        run = load_script("run")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.git("init", "-q", "--bare", "-b", "main", str(root / "origin.git"), cwd=tmp)
+            checkout = root / "server"
+            self.git("clone", "-q", str(root / "origin.git"), str(checkout), cwd=tmp)
+            self.git("commit", "-q", "--allow-empty", "-m", "base", cwd=checkout)
+            self.git("push", "-q", "origin", "HEAD:main", cwd=checkout)
+            for n in (9001, 9002):
+                self.git("worktree", "add", "-q", "-b", f"node/{n}", str(root / "wt" / f"server-{n}"), "origin/main",
+                         cwd=checkout)
+                self.git("commit", "-q", "--allow-empty", "-m", f"work {n}", cwd=root / "wt" / f"server-{n}")
+            self.git("push", "-q", "origin", "node/9001:dev", cwd=checkout)  # merged into the integration branch
+            calls = []
+            run.ROOT, run.gh = root, lambda *a: calls.append(a) or ""
+            run.config = lambda: {"integration_branch": "dev"}
+            run.pr_merge_info = lambda node, branch: {"pr": 7, "by": "human", "ci_red": None}
+            nodes = {n.id: n for n in (node(9001, "server", closed=True, labels=["status:review", "needs:human", "type:gap"]),
+                                       node(9002, "server", closed=True))}
+            run.reconcile(nodes, "client")
+            self.assertEqual(calls, [], "a client runner must not touch server items")
+            self.assertTrue((root / "wt" / "server-9001").exists())
+            run.reconcile(nodes, "server")
+            self.assertFalse((root / "wt" / "server-9001").exists())
+            self.assertTrue((root / "wt" / "server-9002").exists(), "unmerged work must stay")
+            merged = [r for _, _, r in ledger.records() if r["event"] == "merged" and r["node"] == "server#9001"]
+            self.assertEqual([(r["pr"], r["by"]) for r in merged], [(7, "human")], "the merge is on record")
+            self.assertEqual(calls, [("issue", "edit", "9001", "-R", lib.REPOS["server"],
+                                      "--remove-label", "status:review", "--remove-label", "needs:human")])
+
+
+class CheckEnv(Gate):
+    _saved_ensure_clone, _saved_run_code = staticmethod(container.ensure_clone), staticmethod(container.run_code)
+    _saved_clone_path = staticmethod(container.clone_path)
+    """Sandbox stage 1: commands that run code from a worktree get the toolchain env, never secrets."""
+    SECRETS = {"DATABASE_URL": "postgres://u:p@h/db", "OPENROUTER_API_KEY": "sk-or-fake",
+               "GITHUB_TOKEN": "ghp_human", "GH_TOKEN": "github_pat_human", "SSH_AUTH_SOCK": "/tmp/agent.sock",
+               "AWS_SECRET_ACCESS_KEY": "x", "ANTHROPIC_API_KEY": "sk-ant-x", "CLAUDE_CODE_OAUTH_TOKEN": "x"}
+
+    def setUp(self):
+        super().setUp()
+        self.saved = dict(os.environ)
+        os.environ.update(self.SECRETS)
+        self.dump = Path(self.wt).parent / f"env-{os.getpid()}-{id(self)}.txt"
+
+    def tearDown(self):
+        os.environ.clear()
+        os.environ.update(self.saved)
+        self.dump.unlink(missing_ok=True)
+        for name in ("ensure_clone", "run_code", "clone_path"):  # prepare() tests replace these
+            setattr(container, name, getattr(type(self), f"_saved_{name}"))
+        super().tearDown()
+
+    def names(self):
+        return {line.split("=", 1)[0] for line in self.dump.read_text().splitlines() if "=" in line}
+
+    def assert_clean(self):
+        names = self.names()
+        for name in self.SECRETS:
+            self.assertNotIn(name, names)
+        self.assertIn("PATH", names)
+        # Inside the sandbox: the translated check env, the warm caches and the shell's own variables.
+        allowed = set(container.container_env(lib.check_env())) | set(container.cache_env("server"))
+        self.assertLessEqual(names - {"PATH", "PWD", "SHLVL", "_", "OLDPWD"}, allowed)
+
+    def test_green_commands_get_no_secrets(self):
+        self.assertEqual(checks.run_commands([f"env > {self.dump}"], self.wt, "green"), [])
+        self.assert_clean()
+
+    def test_the_red_check_gets_no_secrets(self):
+        self.good_change()
+        # The command fails on the base commit, so red passes; it records the env it ran with.
+        result = self.run_gate(block=f"fence: [crates/core/*]\nchecks: [env > {self.dump}; false]\n")
+        self.assertNotIn("red", self.failed(result))
+        self.assert_clean()
+
+    def test_check_env_has_no_model_logins(self):
+        env = lib.check_env()
+        for name in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR", "GH_TOKEN"):
+            self.assertNotIn(name, env)
+        self.assertEqual(env["PATH"], os.environ["PATH"])
+
+    def prepare(self, repo, number):
+        """prepare() with git faked, recording what runs in the sandbox."""
+        run = load_script("run")
+        sandboxed = []
+        root = Path(tempfile.mkdtemp(prefix="prepare-"))
+
+        def fake_sh(cmd, cwd=None, timeout=None, check=True, env=None):
+            if cmd[:3] == ["git", "worktree", "add"]:
+                Path(cmd[4]).mkdir(parents=True)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        def fake_clone(wt):
+            clone = root / "clones" / Path(wt).name
+            clone.mkdir(parents=True, exist_ok=True)
+            return clone
+
+        def fake_run_code(command, cwd, repo, cfg, timeout=None, extra_mounts=()):
+            sandboxed.append((command, cwd))
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        run.sh, run.ROOT, run.OPS = fake_sh, root, root / "ops"
+        run.container.ensure_clone, run.container.run_code = fake_clone, fake_run_code
+        run.container.clone_path = lambda wt: root / "clones" / Path(wt).name
+        return run.prepare(node(number, repo=repo)), root, sandboxed
+
+    def test_prepare_runs_nothing_and_writes_no_env_file(self):
+        # Zweihander needs no secrets to build or test, so no .env ever enters a worktree or a clone,
+        # and cargo fetches what it needs inside the checks themselves.
+        wt, root, sandboxed = self.prepare("server", 8)
+        self.assertFalse((wt / ".env").exists())
+        self.assertFalse((root / "clones" / "server-8" / ".env").exists())
+        self.assertEqual(sandboxed, [])
+
+
+class Gaps(unittest.TestCase):
+    """A gap blocks the node only on a real, open issue other than the node itself (pilot client#12)."""
+
+    def run_add(self, gaps, existing):
+        run = load_script("run")
+        edits = []
+
+        def fake_gh(*args):
+            if args[:2] == ("issue", "view"):
+                key = f"{'client' if args[4].endswith('client') else 'server'}#{args[2]}"
+                if key not in existing:
+                    raise RuntimeError("not found")
+                return "OPEN\n"
+            edits.append(args)
+            return ""
+        run.gh = fake_gh
+        n = node(12, repo="client", block="fence: [src/*]\nblocked_by: [client#10]\nchecks: []\n")
+        return run.add_gaps(n, gaps), edits
+
+    def test_a_draft_that_names_the_node_itself_blocks_nothing(self):
+        draft = "none filed (gh issue create denied). Body:\n```yaml\nblocked_by: [client#12]\n```"
+        ids, edits = self.run_add(draft, existing={"client#12"})
+        self.assertEqual(ids, [])
+        self.assertEqual(edits, [], "the node must not be rewritten to wait on itself")
+
+    def test_an_id_that_is_not_an_open_issue_blocks_nothing(self):
+        ids, edits = self.run_add("client#999", existing=set())
+        self.assertEqual((ids, edits), ([], []))
+
+    def test_a_real_gap_issue_becomes_a_blocker(self):
+        ids, edits = self.run_add("filed client#95 for the e2e fix", existing={"client#95"})
+        self.assertEqual(ids, ["client#95"])
+        self.assertIn("blocked_by: [client#10, client#95]", edits[0][-1])
+
+
+class AgentEnv(unittest.TestCase):
+    """Sandbox stage 0: agents get an allowlisted env and their own GitHub token, never the human's."""
+    SECRETS = {"DATABASE_URL": "postgres://u:p@h/db", "OPENROUTER_API_KEY": "sk-or-fake",
+               "GITHUB_TOKEN": "ghp_human", "SSH_AUTH_SOCK": "/tmp/agent.sock", "AWS_SECRET_ACCESS_KEY": "x"}
+
+    def setUp(self):
+        self.saved = dict(os.environ)
+        os.environ.update(self.SECRETS)
+
+    def tearDown(self):
+        os.environ.clear()
+        os.environ.update(self.saved)
+
+    def test_env_drops_everything_outside_the_allowlist(self):
+        run = load_script("run")
+        with tempfile.TemporaryDirectory() as tmp:
+            env = run.agent_env(tmp, tmp)
+        for name in self.SECRETS:
+            self.assertNotIn(name, env)
+        self.assertEqual(env["PATH"], os.environ["PATH"])
+        self.assertEqual(env["PWD"], tmp)
+        allowed = set(run.AGENT_ENV_KEEP) | set(run.AGENT_ENV_SET)
+        self.assertLessEqual({k for k in env if not k.startswith("GIT_CONFIG_")}, allowed)
+
+    def test_agent_gets_its_own_token_and_no_gh_login(self):
+        run = load_script("run")
+        with tempfile.TemporaryDirectory() as tmp:
+            env = run.agent_env(tmp, tmp)
+            self.assertEqual(env["GH_TOKEN"], FAKE_AGENT_TOKEN)
+            # An empty gh config dir: without GH_TOKEN, gh has no login to fall back to.
+            self.assertEqual(env["GH_CONFIG_DIR"], tmp)
+
+    def test_git_reaches_github_over_https_with_the_agent_token_only(self):
+        run = load_script("run")
+        with tempfile.TemporaryDirectory() as tmp:
+            env = run.agent_env(tmp, tmp)
+            git = lambda *a: subprocess.run(["git", *a], env=env, cwd=tmp, capture_output=True, text=True).stdout
+            self.assertEqual(git("config", "--get-all", "url.https://github.com/.insteadOf").split(),
+                             ["git@github.com:", "ssh://git@github.com/"])
+            # An empty helper first clears any helper the human configured; then only gh, which reads GH_TOKEN.
+            self.assertEqual(git("config", "--get-all", "credential.helper").split("\n")[:2],
+                             ["", "!gh auth git-credential"])
+            self.assertEqual(env["GIT_TERMINAL_PROMPT"], "0")
+
+    def test_missing_token_stops_before_the_agent_starts(self):
+        run = load_script("run")
+        with tempfile.TemporaryDirectory() as tmp:
+            run.AGENT_GH_TOKEN = Path(tmp, "absent")
+            with self.assertRaises(run.Stop) as err:
+                run.agent_env(tmp, tmp)
+            self.assertIn("WORKFLOW.md", str(err.exception))
+
+    def test_a_token_that_is_not_fine_grained_is_refused(self):
+        run = load_script("run")
+        with tempfile.TemporaryDirectory() as tmp:
+            for wrong in ("ghp_classic", "gho_from_gh_login", ""):
+                run.AGENT_GH_TOKEN = Path(tmp, "token")
+                run.AGENT_GH_TOKEN.write_text(wrong)
+                with self.assertRaises(run.Stop):
+                    run.agent_env(tmp, tmp)
+
+    def test_the_agent_process_sees_only_the_agent_env(self):
+        run = load_script("run")
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as wt_root:
+            wt = git_worktree(wt_root)
+            fake = Path(tmp, "opencode")
+            fake.write_text("#!/bin/sh\nenv\n")
+            fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+            os.environ["PATH"] = f"{tmp}:{os.environ['PATH']}"
+            run.STATE, run.HANDOFF_DIR = Path(tmp), Path(tmp, "handoff")
+            _, text = run.run_agent("opencode", "p", wt, {"timeout_min": 1, "budget_usd": 1, "opencode_model": "fake/model"})
+            names = {line.split("=", 1)[0] for line in text.splitlines() if "=" in line}
+            for name in self.SECRETS:
+                self.assertNotIn(name, names)
+            self.assertIn(f"GH_TOKEN={FAKE_AGENT_TOKEN}", text.splitlines())
+
+
+def tearDownModule():
+    fakes.restore_repos()
+
+
+if __name__ == "__main__":
+    unittest.main()

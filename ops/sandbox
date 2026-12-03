@@ -1,0 +1,25 @@
+#!/usr/bin/env python3
+"""Sandbox images (ADR 0003). Usage: ops/sandbox build|warm|tags [zweihander|egress]
+
+build: build the images, then warm their caches. warm: fetch and compile main into the sandbox cargo caches.
+Every image is built before any warm, because warming runs in the sandbox and needs the egress proxy.
+"""
+import sys
+
+sys.path.insert(0, __file__.rsplit("/", 1)[0])
+import container
+from lib import REPOS, config
+
+args = sys.argv[1:]
+if not args or args[0] not in ("build", "warm", "tags"):
+    sys.exit(__doc__)
+repos = args[1:] or [*REPOS, "egress"]
+if args[0] == "build":
+    for repo in repos:
+        container.build(repo)
+if args[0] in ("build", "warm"):
+    for repo in repos:
+        if repo in REPOS:
+            container.warm(repo, config())
+for repo in repos:
+    print(container.image_tag(repo))

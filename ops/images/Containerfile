@@ -1,0 +1,38 @@
+# Sandbox images for agent runs and checks (ADR 0003). Build with: ops/sandbox build [zweihander|egress]
+# Every version is pinned; the tag is a hash of this file, so changing a version means a rebuild.
+# Rust matches the toolchain the human builds Zweihander with (rustc 1.98.1).
+ARG RUST_IMAGE=docker.io/library/rust:1.98.1-bookworm
+ARG NODE_IMAGE=docker.io/library/node:24.19.0-bookworm-slim
+
+FROM ${RUST_IMAGE} AS rust
+# rustfmt and clippy for the green commands; the musl target for the static zwei-host build (SPEC).
+RUN rustup component add rustfmt clippy && rustup target add x86_64-unknown-linux-musl
+
+FROM ${NODE_IMAGE} AS base
+ARG CLAUDE_CODE_VERSION=2.1.319
+ARG OPENCODE_VERSION=1.18.35
+ARG GH_VERSION=2.103.3
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl git ripgrep \
+ && rm -rf /var/lib/apt/lists/*
+RUN curl -fsSL "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_amd64.tar.gz" \
+    | tar -xz -C /usr/local --strip-components=1 "gh_${GH_VERSION}_linux_amd64/bin/gh"
+ENV LANG=C.UTF-8
+RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" "opencode-ai@${OPENCODE_VERSION}" \
+ && npm cache clean --force
+# Runs as the host user through --userns=keep-id; HOME is a throwaway tmpfs per run.
+
+FROM base AS zweihander
+# A C compiler and linker: rustc links through cc, and aws-lc-rs (zwei-web) builds C. musl-tools for the
+# static target. The toolchain is root-owned and read-only to the sandbox user; CARGO_HOME is set per run.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends gcc libc6-dev make musl-tools pkg-config \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=rust /usr/local/rustup /usr/local/rustup
+COPY --from=rust /usr/local/cargo/bin /usr/local/cargo/bin
+RUN chmod -R a+rX /usr/local/rustup /usr/local/cargo
+ENV RUSTUP_HOME=/usr/local/rustup PATH=/usr/local/cargo/bin:$PATH
+
+FROM ${NODE_IMAGE} AS egress
+# The allowlist proxy (ADR 0002). Config and filter are mounted at run time from ops/.state/egress.
+RUN apt-get update && apt-get install -y --no-install-recommends tinyproxy && rm -rf /var/lib/apt/lists/*

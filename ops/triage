@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""One digest of everything waiting on a human, plus repeated lessons.
+
+ops/triage          print the digest
+ops/triage --apply  also open skill-update nodes for repeated lessons that have no follow-up PR
+"""
+import re
+import sys
+
+sys.path.insert(0, __file__.rsplit("/", 1)[0])
+from lib import AGENTS, REPOS, ROOT, analyze, base_ref, checkout, config, egress_refusals, gh, last_handoff, load_nodes, parse_handoff, sh
+
+
+def repeated_lessons(text):
+    """Return lesson titles marked as repeats whose follow-up names no PR."""
+    found = []
+    entries = text.split("## Entries", 1)[-1]
+    for entry in re.split(r"^### ", entries, flags=re.M)[1:]:
+        repeated = re.search(r"\*\*Repeated\?:\*\*\s*(.*)", entry)
+        follow_up = re.search(r"\*\*Follow-up:\*\*\s*(.*)", entry)
+        if repeated and "same" in repeated.group(1).lower():
+            done = follow_up and re.search(r"PR #\d+", follow_up.group(1)) and "pending" not in follow_up.group(1)
+            if not done:
+                found.append(entry.splitlines()[0].strip())
+    return found
+
+
+def main():
+    nodes = load_nodes(ttl=0)
+    graph = analyze(nodes)
+    print("WAITING ON YOU")
+    for key in graph["human"]:
+        node = nodes[key]
+        previous = last_handoff(node)
+        ask = parse_handoff(previous).get("NEXT", "") if previous else ""
+        print(f"  {key} {node.title[:60]}" + (f"\n    {ask[:200]}" if ask else ""))
+    if graph["unmapped"]:
+        print("NO NODE BLOCK: " + ", ".join(graph["unmapped"]))
+    if graph["cycles"]:
+        print("CYCLES: " + ", ".join(graph["cycles"]))
+    refusals = {k: v for k, v in egress_refusals().items() if k in nodes and not nodes[k].closed}
+    if refusals:
+        print("EGRESS REFUSED (add to ops/egress-allowlist in a reviewed PR, or treat as suspicious)")
+        for key, hosts in refusals.items():
+            print(f"  {key}: {', '.join(hosts)}")
+    print(f"READY {len(graph['ready'])}, ACTIVE {len(graph['active'])}, WAITING {len(graph['waiting'])}")
+    for repo, full in REPOS.items():
+        lessons = sh(["git", "show", f"{base_ref(config())}:docs/LESSONS.md"], cwd=checkout(repo), check=False).stdout
+        repeats = repeated_lessons(lessons)
+        if not repeats:
+            continue
+        print(f"REPEATED LESSONS in {repo}: {len(repeats)}")
+        for title in repeats:
+            print(f"  {title}")
+        if "--apply" in sys.argv and not any(n.has("skill-update") and n.repo == repo and not n.closed for n in nodes.values()):
+            agent = AGENTS[repo]
+            listing = "\n".join(f"- {t}" for t in repeats)
+            body = (f"Turn these repeated lessons into a check, lint rule, or rule change, in that order of preference:\n\n"
+                    f"{listing}\n\n```yaml\nfence: [docs/*, .claude/*, .opencode/*, CLAUDE.md, AGENTS.md, scripts/*, .github/*]\n"
+                    f"blocked_by: []\nchecks: []\nred: false\n```\n")
+            gh("issue", "create", "-R", full, "--title", "Apply repeated lessons", "--body", body, "--label", "skill-update",
+               "--label", "type:gap", "--label", f"agent:{agent}", "--label", "status:todo")
+
+
+main()

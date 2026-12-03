@@ -1,0 +1,823 @@
+#!/usr/bin/env python3
+"""Orchestrator: next -> worktree -> agent -> gate -> PR -> CI -> review -> merge or escalate.
+
+ops/run [--repo zweihander] [--node zweihander#15] [--once] [--auto]
+ops/run --reconcile   tidy labels and worktrees after you merge
+ops/run --check-agent-auth   prove the agent token reads issues and cannot push
+ops/run --check-sandbox   prove the sandbox walls from inside each image
+Without --auto every outward step asks first. Run one process per repo for parallel work.
+"""
+import contextlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+sys.path.insert(0, __file__.rsplit("/", 1)[0])
+import importlib.machinery
+import importlib.util
+
+import budget
+import container
+import creds
+import dispatch
+import identity
+import ledger
+import merge_policy
+from checks import feedback, gate, saw_key
+from lib import (AGENT_LOGIN_KEEP, AGENTS, HANDOFF_DIR, HANDOFF_MARK, HOLD_FILE, OPS, PROXY_ENV_KEEP, REPOS, ROOT, STATE,
+                 STOP_FILE, TOOLCHAIN_ENV_KEEP, analyze, config, gh, gh_env, handoff_path, load_nodes,
+                 load_state, parse_handoff, push_argv, save_state, sh, state_path, with_egress, base_ref, integration)
+
+_loader = importlib.machinery.SourceFileLoader("brief", str(OPS / "brief"))
+_spec = importlib.util.spec_from_loader("brief", _loader)
+_brief = importlib.util.module_from_spec(_spec)
+_loader.exec_module(_brief)
+
+AUTO = "--auto" in sys.argv
+LAST_AGENT_ERROR = None  # the API error that ended the last agent run, if any
+LAST_EGRESS_REFUSED = []  # hosts the sandbox's proxy refused during the last agent run
+REVIEW_UNAVAILABLE = None  # why the last independent review returned no findings
+VERIFY_UNAVAILABLE = None  # why the last verification returned no verdict
+LAST_COST = None  # what the last agent run spent, in USD, as the agent reported it
+LAST_COST_ESTIMATED = False  # True when a stopped Claude run is counted at its whole allowance (it reports only at the end)
+CLAUDE_TOOLS = ["Read", "Edit", "Write", "Glob", "Grep", "Bash(cargo:*)", "Bash(rustc:*)",
+                "Bash(git add:*)", "Bash(git commit:*)", "Bash(git status:*)", "Bash(git diff:*)",
+                "Bash(git log:*)", "Bash(git show:*)", "Bash(gh issue view:*)", "Bash(gh issue list:*)",
+                "Bash(gh issue create:*)", "Bash(gh issue comment:*)", "Bash(rg:*)", "Bash(ls:*)"]
+# The verifier edits files to sabotage tests and undoes them with git checkout; it never commits or files issues.
+VERIFIER_TOOLS = [t for t in CLAUDE_TOOLS if not t.startswith(("Bash(git add", "Bash(git commit", "Bash(gh issue create",
+                                                              "Bash(gh issue comment"))] + ["Bash(git checkout:*)"]
+
+# The agent's own GitHub identity, with Issues read/write and Metadata read only: the agent App's
+# installation token (github_identity: apps, ADR 0006), or before that a fine-grained token in this file.
+# It cannot push, open PRs or merge; ops/run does those. See WORKFLOW.md.
+AGENT_GH_TOKEN = OPS / "env" / "agent.gh-token"
+# Agents run code they write (cargo test, build scripts), so every variable passed here reaches that
+# code too. The lists live in lib.py, shared with the gate's checks; agents add only their CLI login.
+AGENT_ENV_KEEP = {**TOOLCHAIN_ENV_KEEP, **AGENT_LOGIN_KEEP, **PROXY_ENV_KEEP}
+# Set by ops/run itself, never copied from the parent.
+AGENT_ENV_SET = {"PWD", "OPENCODE_CONFIG_CONTENT", "GH_TOKEN", "GH_CONFIG_DIR", "GH_PROMPT_DISABLED",
+                 "GIT_TERMINAL_PROMPT", "GIT_CONFIG_COUNT"}
+# Git config through the environment. The remotes use SSH and the human's key, so github.com goes
+# over HTTPS instead, where the only credential is the agent token (gh reads GH_TOKEN). The empty
+# helper first clears any helper the human configured.
+AGENT_GIT_CONFIG = [("url.https://github.com/.insteadOf", "git@github.com:"),
+                    ("url.https://github.com/.insteadOf", "ssh://git@github.com/"),
+                    ("credential.helper", ""),
+                    ("credential.helper", "!gh auth git-credential")]
+
+
+class Stop(Exception):
+    pass
+
+
+class QuotaHit(Stop):
+    """The agent's plan or API said its quota is gone. The queue pauses; the node is not at fault."""
+
+
+class DailySpent(Stop):
+    """Today's budget is spent. The queue waits for 00:00 in budget_tz; the node is not at fault."""
+
+
+def agent_token(repo, cfg):
+    """The agent's GitHub token for one repo."""
+    if identity.mode(cfg) == "apps":
+        try:
+            return identity.token("agent", [REPOS[repo]], cfg)
+        except (identity.IdentityError, creds.SecretMissing) as err:
+            raise Stop(f"no agent token: {err}")
+    try:
+        token = (creds.read("agent-gh-token", cfg) if creds.mode(cfg) == "creds" else AGENT_GH_TOKEN.read_text()).strip()
+    except (FileNotFoundError, creds.SecretMissing):
+        raise Stop(f"no agent GitHub token at {AGENT_GH_TOKEN}; see 'Agent GitHub token' in WORKFLOW.md")
+    if not token.startswith("github_pat_"):
+        raise Stop(f"{AGENT_GH_TOKEN} must hold a fine-grained token (github_pat_...), not a classic or gh login token")
+    return token
+
+
+def agent_env(wt, gh_config_dir, repo=None):
+    """The whole environment an agent gets. gh_config_dir is an empty dir, so gh has no login to fall back to."""
+    token = agent_token(repo or Path(wt).name.split("-")[0], config())
+    env = {k: os.environ[k] for k in AGENT_ENV_KEEP if k in os.environ}
+    env.update(PWD=str(wt), GH_TOKEN=token, GH_CONFIG_DIR=str(gh_config_dir), GH_PROMPT_DISABLED="1",
+               GIT_TERMINAL_PROMPT="0", GIT_CONFIG_COUNT=str(len(AGENT_GIT_CONFIG)))
+    for i, (key, value) in enumerate(AGENT_GIT_CONFIG):
+        env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"] = key, value
+    return env
+
+
+def confirm(step):
+    if STOP_FILE.exists():
+        raise Stop("stop requested")
+    if not AUTO and input(f"{step} [y/N] ").strip().lower() != "y":
+        raise Stop(f"declined: {step}")
+
+
+def lib_checkout(repo):
+    """lib.checkout, through this module's ROOT, so tests can move the control plane."""
+    return ROOT / repo
+
+
+def cargo_registry(repo):
+    """The crate sources agents may read, at their path inside the sandbox: the warm CARGO_HOME, else the per-run one."""
+    home = container.cache_env(repo).get("CARGO_HOME") or container.container_env({})["CARGO_HOME"]
+    return f"{home}/registry"
+
+
+def read_events(lines, seen, log, events):
+    """Log OpenCode JSON events readably, keep the reply text, and add up the cost."""
+    for line in lines:
+        try:
+            event = json.loads(line) if events else None
+        except ValueError:
+            event = None
+        if not isinstance(event, dict) or "type" not in event:
+            seen["text"].append(line)
+            log.write(line + "\n")
+            continue
+        part = event.get("part", {})
+        if event["type"] == "step_finish":
+            seen["cost"] += part.get("cost") or 0
+        elif event["type"] == "tool_use":
+            state = part.get("state", {})
+            log.write(f"→ {part.get('tool')} {state.get('title') or ''} [{state.get('status')}]\n")
+        elif event["type"] == "text":
+            seen["text"].append(part.get("text", ""))
+            log.write(part.get("text", "") + "\n")
+        elif event["type"] == "error":
+            # An API refusal (no balance, region, auth) ends the run; say so instead of failing silently.
+            error = event.get("error") or {}
+            data = error.get("data") or {}
+            status = f" {data['statusCode']}" if data.get("statusCode") else ""
+            seen["error"] = f"opencode {error.get('name', 'error')}{status}: {data.get('message') or error}"
+            log.write(f"ERROR {seen['error']}\n")
+    log.flush()
+
+
+def claude_result(text, code):
+    """Claude -p --output-format json prints one result object at the end: (reply, cost, error)."""
+    try:
+        result = json.loads(text.strip())
+    except ValueError:
+        result = None
+    if not isinstance(result, dict) or result.get("type") != "result":
+        # Plain text: an older CLI, or a failure before the run started. Its last line says why.
+        lines = [l for l in text.strip().splitlines() if l.strip()]
+        return text, None, (f"claude exited {code}: {lines[-1][:300]}" if code and lines else None)
+    reply = result.get("result") or ""
+    error = None
+    if result.get("is_error") or result.get("subtype", "success") != "success":
+        error = f"claude {result.get('subtype', 'error')}: {reply[:300] or result.get('errors') or 'no detail'}"
+    return reply, result.get("total_cost_usd"), error
+
+
+def run_agent(agent, prompt, wt, cfg, read_only=False, verify=False):
+    global LAST_AGENT_ERROR, LAST_EGRESS_REFUSED, LAST_COST, LAST_COST_ESTIMATED
+    LAST_AGENT_ERROR, LAST_EGRESS_REFUSED, LAST_COST, LAST_COST_ESTIMATED = None, [], None, False
+    HANDOFF_DIR.mkdir(parents=True, exist_ok=True)
+    container.mode(cfg)
+    repo = Path(wt).name.split("-")[0]
+    container.require_image(repo)  # fail closed before anything starts
+    container.ensure_egress(cfg)
+    # The agent works in its own clone, never the human's worktree. The verifier gets a fresh copy it may
+    # break while it sabotages tests; nothing in it comes back.
+    work = container.verify_clone(wt, repo, cfg) if verify else container.ensure_clone(wt)
+    if agent == "claude":
+        tools = ["Read", "Glob", "Grep"] if read_only else VERIFIER_TOOLS if verify else CLAUDE_TOOLS
+        dirs = [str(HANDOFF_DIR), cargo_registry(repo)]
+        cmd = ["claude", "-p", "--model", cfg["claude_model"], "--effort", cfg["claude_effort"],
+               "--max-budget-usd", str(cfg["budget_usd"]), "--no-session-persistence", "--output-format", "json",
+               "--add-dir", *dirs, "--allowedTools", *tools]
+        if not read_only:
+            cmd += ["--permission-mode", "acceptEdits"]
+    else:
+        cmd = ["opencode", "run", "--model", cfg["opencode_model"], "--dir", str(work), "--format", "json"]
+        if cfg.get("opencode_effort"):  # OpenCode calls reasoning effort a model variant
+            cmd += ["--variant", cfg["opencode_effort"]]
+        if read_only:
+            cmd += ["--agent", "plan"]
+    # Outside the worktree, agents may read the crate sources and write their handoff file.
+    # OpenCode takes its project directory from PWD, not from the process cwd.
+    # Everything else outside is "deny", not the default "ask": a rejected ask ends the whole OpenCode
+    # run without a handoff, while a deny returns an error the agent can read and work around.
+    outside = {"*": "deny", f"{cargo_registry(repo)}/**": "allow", f"{HANDOFF_DIR}/*": "allow"}
+    log_path = STATE / f"{Path(wt).name}.log"
+    seen, partial = {"cost": 0.0, "text": []}, ""
+    with tempfile.TemporaryDirectory() as tmp, open(log_path, "a") as log, contextlib.ExitStack() as stack:
+        gh_config = Path(tmp, "gh")
+        gh_config.mkdir()
+        env = agent_env(work, gh_config)
+        env["OPENCODE_CONFIG_CONTENT"] = json.dumps({"permission": {"external_directory": outside}})
+        if agent == "claude":
+            env["CLAUDE_CODE_OAUTH_TOKEN"] = container.claude_token()
+        home = stack.enter_context(container.agent_home())
+        env_path = stack.enter_context(container.env_file({**container.container_env(env),
+                                                           **container.cache_env(repo)}))
+        mounts = container.agent_mounts(work, read_only, HANDOFF_DIR, home) + container.cache_mounts(repo)
+        box_name = f"zw-{agent}-{Path(wt).name}-{int(time.time())}"  # ops/stop --now kills ^zw- boxes
+        cmd = container.podman_argv(repo, cfg, work, cmd, env_path, mounts=mounts, read_only=read_only,
+                                    name=box_name)
+        env = dict(os.environ)  # for podman itself; the agent sees only the env file
+        out = Path(tmp, "out")
+        # The prompt goes through stdin: one argv string is capped at 128 KiB, and a review prompt
+        # carries the whole diff.
+        brief = Path(tmp, "prompt")
+        brief.write_text(prompt)
+        with open(out, "w") as sink, open(out) as source, open(brief) as stdin:
+            child = subprocess.Popen(cmd, cwd=wt, env=env, stdin=stdin, stdout=sink, stderr=log, text=True,
+                                     start_new_session=True)
+            started = time.time()
+            deadline = started + cfg["timeout_min"] * 60
+            # OpenCode streams JSON events; a run that prints nothing for this long has stalled.
+            # Claude -p prints only at the end, so it has no idle limit.
+            idle_s = cfg.get("idle_min", 10) * 60 if agent == "opencode" else None
+            last_output = started
+            while True:
+                done = child.poll() is not None
+                fresh = source.read()
+                if fresh:
+                    last_output = time.time()
+                chunk = partial + fresh
+                lines = chunk.split("\n")
+                partial = "" if done else lines.pop()
+                if done and lines and not lines[-1]:
+                    lines.pop()
+                read_events(lines, seen, log, events=agent == "opencode")
+                if done:
+                    break
+                over_budget = agent == "opencode" and seen["cost"] > cfg["budget_usd"]
+                idle = idle_s is not None and time.time() - last_output > idle_s
+                if STOP_FILE.exists() or time.time() > deadline or over_budget or idle:
+                    # What the stopped run spent still counts toward today's budget. Claude reports only
+                    # at the end, so it is counted at its whole allowance, the most it could have spent.
+                    LAST_COST = round(seen["cost"], 4) if agent == "opencode" else float(cfg["budget_usd"])
+                    LAST_COST_ESTIMATED = agent == "claude"
+                    os.killpg(child.pid, signal.SIGTERM)
+                    child.wait(30)
+                    if box_name:
+                        subprocess.run([container.PODMAN, "rm", "-f", "--ignore", box_name], capture_output=True)
+                    raise Stop("stop requested" if STOP_FILE.exists() else
+                               f"cost budget spent (${seen['cost']:.2f})" if over_budget else
+                               f"no output for {cfg.get('idle_min', 10):g} min" if idle else "time budget spent")
+                time.sleep(3)
+                elapsed = int(time.time() - started)
+                if elapsed >= 60 and elapsed % 60 < 3:
+                    cost = f", ${seen['cost']:.2f}" if agent == "opencode" else ""
+                    print(f"  {agent} working, {elapsed // 60} min{cost} (tail -f {log_path})", flush=True)
+    reply = "\n".join(seen["text"])
+    if agent == "claude":
+        reply, LAST_COST, LAST_AGENT_ERROR = claude_result(reply, child.returncode)
+    else:
+        LAST_AGENT_ERROR, LAST_COST = seen.get("error"), round(seen["cost"], 4)
+    refused = LAST_EGRESS_REFUSED = container.save_egress_log(Path(wt).name, started)
+    if refused:
+        print(f"  egress refused for {Path(wt).name}: {', '.join(refused)} (ops/.state/egress/)", flush=True)
+    if not read_only and not verify:
+        # The gate, the push and the review read the human's worktree; the agent's commits come
+        # back as a bundle with hooks off. Uncommitted changes in the clone stay there.
+        container.import_agent_commits(work, wt, repo, cfg)
+    if budget.quota_hit(LAST_AGENT_ERROR):
+        raise QuotaHit(LAST_AGENT_ERROR)
+    return child.returncode, reply
+
+
+def prepare(node):
+    wt = ROOT / "wt" / f"{node.repo}-{node.number}"
+    checkout = lib_checkout(node.repo)
+    sh(["git", "fetch", "-q", "origin"], cwd=checkout)
+    if not wt.exists():
+        cfg = config()
+        slug = re.sub(r"[^a-z0-9]+", "-", node.title.lower())[:30].strip("-")
+        sh(["git", "worktree", "add", "-q", str(wt), "-b", f"node/{node.number}-{slug}",
+            "--no-track", base_ref(cfg)], cwd=checkout)
+        container.ensure_clone(wt)
+    return wt
+
+
+def audit(event, node=None, **fields):
+    """One record in the audit ledger (ops/ledger.py) for what the orchestrator just did or decided."""
+    return ledger.append(event, actor="orchestrator", node=node.id if node else None, **fields)
+
+
+def set_status(node, new):
+    gh("issue", "edit", str(node.number), "-R", REPOS[node.repo], "--add-label", new,
+       *[arg for label in node.labels if label.startswith("status:") and label != new
+         for arg in ("--remove-label", label)])
+    node.labels = [l for l in node.labels if not l.startswith("status:")] + [new]
+
+
+def post_handoff(node, text):
+    text = with_egress(text, load_state(node.id).get("egress_refused", []))
+    gh("issue", "comment", str(node.number), "-R", REPOS[node.repo],
+       "--body", f"{HANDOFF_MARK}\n{ledger.anchor()}\n{text.strip()}")
+
+
+def escalate(node, reason, feedback_text="", event="escalated"):
+    """Hand the node to the human: a decision is needed ("escalated") or a PR is ready to merge ("ready")."""
+    audit(event, node, reason=reason[:500])
+    post_handoff(node, f"STATUS: needs_human\nNEXT: {reason}\nKNOWN: {feedback_text or 'see the run log'}")
+    gh("issue", "edit", str(node.number), "-R", REPOS[node.repo], "--add-label", "needs:human")
+    if event == "escalated" and node.has("status:in-progress"):
+        # Nothing runs it any more. Left in progress, the service would later take it for an interrupted run.
+        set_status(node, "status:todo")
+    if "needs:human" not in node.labels:
+        node.labels = [*node.labels, "needs:human"]
+    drop_run_label(node)
+    print(f"{node.id}: escalated: {reason}")
+
+
+def drop_run_label(node):
+    """The node no longer waits to be dispatched: it is ready, escalated or stopped. Adding the label again
+    is the human's way of saying "run it again"."""
+    if node.has(dispatch.RUN_LABEL):
+        gh("issue", "edit", str(node.number), "-R", REPOS[node.repo], "--remove-label", dispatch.RUN_LABEL)
+        node.labels = [l for l in node.labels if l != dispatch.RUN_LABEL]
+
+
+def comment(node, text):
+    """A status comment on the node's issue, so the human sees it on GitHub's app."""
+    gh("issue", "comment", str(node.number), "-R", REPOS[node.repo], "--body", f"{ledger.anchor()}\n{text}")
+
+
+def open_issue(key):
+    repo, _, number = key.partition("#")
+    try:
+        return gh("issue", "view", number, "-R", REPOS[repo], "--json", "state", "--jq", ".state").strip() == "OPEN"
+    except RuntimeError:
+        return False
+
+
+def add_gaps(node, gaps):
+    """Add gap issues as blockers, so the graph reschedules this node after them. Only ids of real, open
+    issues other than this node count: an agent that could not file its gap writes a draft, and a draft
+    naming this node once made it wait on itself (pilot client#12)."""
+    found = dict.fromkeys(re.findall(rf"(?:{'|'.join(map(re.escape, REPOS))})#\d+", gaps))
+    ids = [key for key in found if key != node.id and open_issue(key)]
+    if not ids:
+        return []
+    current = node.block.get("blocked_by", [])
+    merged = ", ".join(dict.fromkeys(current + ids))
+    body = re.sub(r"^blocked_by:.*$", f"blocked_by: [{merged}]", node.body, flags=re.M)
+    gh("issue", "edit", str(node.number), "-R", REPOS[node.repo], "--body", body)
+    return ids
+
+
+def wait_ci(node, branch, cfg):
+    full = REPOS[node.repo]
+    deadline = time.time() + cfg["ci_wait_min"] * 60
+    time.sleep(20)
+    while time.time() < deadline:
+        if STOP_FILE.exists():
+            raise Stop("stop requested")
+        raw = sh(["gh", "pr", "checks", branch, "-R", full, "--json", "name,bucket"], check=False, env=gh_env()).stdout
+        checks = json.loads(raw or "[]")
+        if checks and all(c["bucket"] != "pending" for c in checks):
+            bad = [c["name"] for c in checks if c["bucket"] == "fail"]
+            return [{"check": "ci", "expected": "all PR checks pass", "saw": f"failed: {bad}"}] if bad else []
+        time.sleep(60)
+    return [{"check": "ci", "expected": "CI finishes", "saw": "timed out"}]
+
+
+def parse_findings(text):
+    """The reviewer's last {"findings": [...]} object, fenced as asked or bare (models drop the fence)."""
+    blocks = re.findall(r"```json\s*(\{.*?\})\s*```", text, re.S)
+    if blocks:
+        return json.loads(blocks[-1])["findings"]
+    decoder, found = json.JSONDecoder(), None
+    for match in re.finditer(r'\{\s*"findings"', text):
+        try:
+            found = decoder.raw_decode(text, match.start())[0]["findings"]
+        except (ValueError, KeyError):
+            continue
+    return found
+
+
+def independent_review(node, wt, cfg):
+    """A fresh session of the other agent, given only the issue and the diff.
+    Returns None when no findings came back; REVIEW_UNAVAILABLE then says why, and the PR says so too."""
+    global REVIEW_UNAVAILABLE
+    REVIEW_UNAVAILABLE = None
+    diff = sh(["git", "diff", f"{base_ref(cfg)}...HEAD"], cwd=wt).stdout
+    prompt = f"{(OPS / 'prompts/review.md').read_text()}\n\n## Issue\n{node.body}\n\n## Diff\n{diff}"
+    reviewer = "claude" if AGENTS[node.repo] == "opencode" else "opencode"
+    branch = sh(["git", "branch", "--show-current"], cwd=wt).stdout.strip()
+    # The review gets its own, shorter budget: the work is already built, pushed and green.
+    review_cfg = {**cfg, "timeout_min": cfg.get("review_timeout_min", cfg["timeout_min"])}
+    try:
+        review_cfg["budget_usd"] = budget.allowance(cfg)
+        try:
+            code, text = run_agent(reviewer, prompt, wt, review_cfg, read_only=True)
+        finally:
+            audit("review.run", node, agent=reviewer, cost_usd=LAST_COST,
+                  cost_estimated=LAST_COST_ESTIMATED or None, error=LAST_AGENT_ERROR)
+    except budget.BudgetSpent as spent:
+        code, text, REVIEW_UNAVAILABLE = 1, "", str(spent)
+    except QuotaHit as hit:
+        # The PR is already green; the queue waits, but this PR still reaches the human.
+        until = budget.pause_for_quota(reviewer, str(hit), cfg)
+        code, text, REVIEW_UNAVAILABLE = 1, "", f"{hit}; {reviewer} is paused until {until:%Y-%m-%d %H:%M %Z}"
+    except Stop as stop:
+        if STOP_FILE.exists():
+            raise
+        code, text, REVIEW_UNAVAILABLE = 1, "", str(stop)
+    findings = None if code else parse_findings(text)
+    if findings is None:
+        REVIEW_UNAVAILABLE = REVIEW_UNAVAILABLE or LAST_AGENT_ERROR or "the reply had no findings block"
+        gh("pr", "comment", branch, "-R", REPOS[node.repo],
+           "--body", f"Independent review unavailable ({reviewer}): {REVIEW_UNAVAILABLE}. The human verifies this PR.")
+        return None
+    lines = [f"- **{f.get('severity')}** `{f.get('file')}`: {f.get('summary')}" for f in findings]
+    gh("pr", "comment", branch, "-R", REPOS[node.repo],
+       "--body", f"Independent review ({reviewer})\n\n" + ("\n".join(lines) or "No findings."))
+    return findings
+
+
+def weigh_verdict(node, report, findings, tier):
+    """Turn the verifier's report into gate failures (a confirmed High goes back to the agent) and a note for
+    the human. A High the review missed is an escaped High: it is recorded and turns tier 2 auto-merge off."""
+    if report is None:
+        audit("verify", node, available=False, reason=(VERIFY_UNAVAILABLE or "")[:300])
+        return [], f" Verifier unavailable ({VERIFY_UNAVAILABLE})."
+    high = report.get("high") or []
+    escaped = [h for h in high if not h.get("review_had_it")] if findings is not None and tier >= 2 else []
+    audit("verify", node, available=True, verdict=report["verdict"], high=len(high), escaped=len(escaped),
+          gaps=len(report.get("gaps") or []))
+    for h in escaped:
+        ledger.append("note", actor="verifier", node=node.id, kind="escaped-high",
+                      text=f"{h.get('file')}: {h.get('summary')}"[:500])
+        merge_policy.escaped_high(node.id, f"{h.get('file')}: {h.get('summary')}", by="verifier")
+    failures = [{"check": "verify", "expected": "no High findings", "saw": f"{h.get('file')}: {h.get('summary')}"}
+                for h in high]
+    return failures, f" Verifier: {report['verdict']}. {report.get('summary', '')}".rstrip()
+
+
+def parse_verdict(text):
+    """The verifier's last {"verdict": ...} object, fenced or bare."""
+    decoder, found = json.JSONDecoder(), None
+    for match in re.finditer(r'\{\s*"verdict"', text or ""):
+        try:
+            value = decoder.raw_decode(text, match.start())[0]
+        except ValueError:
+            continue
+        if value.get("verdict") in ("merge", "fix-small", "rework", "blocked"):
+            found = value
+    return found
+
+
+def verify(node, wt, cfg, findings):
+    """The verifier as an orchestrator step (ADR 0008): a fresh session in the sandbox checks the PR against the
+    issue, weighs the review's findings and sabotages the tests. Returns its report, or None (VERIFY_UNAVAILABLE
+    says why). Its verdict goes on the PR as a comment."""
+    global VERIFY_UNAVAILABLE
+    VERIFY_UNAVAILABLE = None
+    diff = sh(["git", "diff", f"{base_ref(cfg)}...HEAD"], cwd=wt).stdout
+    if findings is None:
+        listed = "(no independent review for tier 1)"
+    else:
+        listed = "\n".join(f"- {f.get('severity')} {f.get('file')}: {f.get('summary')}" for f in findings) or "(none)"
+    prompt = (f"{(OPS / 'prompts/verify.md').read_text()}\n\n## Issue\n{node.body}\n\n## Review findings\n{listed}"
+              f"\n\n## Diff\n{diff}")
+    agent = cfg.get("verifier_agent", "claude")
+    branch = sh(["git", "branch", "--show-current"], cwd=wt).stdout.strip()
+    verify_cfg = {**cfg, "timeout_min": cfg.get("verify_timeout_min", cfg["timeout_min"])}
+    text = ""
+    try:
+        verify_cfg["budget_usd"] = budget.allowance(cfg)
+        try:
+            _, text = run_agent(agent, prompt, wt, verify_cfg, verify=True)
+        finally:
+            audit("verify.run", node, agent=agent, cost_usd=LAST_COST,
+                  cost_estimated=LAST_COST_ESTIMATED or None, error=LAST_AGENT_ERROR)
+    except budget.BudgetSpent as spent:
+        VERIFY_UNAVAILABLE = str(spent)
+    except QuotaHit as hit:
+        until = budget.pause_for_quota(agent, str(hit), cfg)
+        VERIFY_UNAVAILABLE = f"{hit}; {agent} is paused until {until:%Y-%m-%d %H:%M %Z}"
+    except (Stop, container.SandboxError) as stop:
+        if STOP_FILE.exists():
+            raise
+        VERIFY_UNAVAILABLE = str(stop)
+    report = parse_verdict(text) if not VERIFY_UNAVAILABLE else None
+    if report is None:
+        VERIFY_UNAVAILABLE = VERIFY_UNAVAILABLE or LAST_AGENT_ERROR or "the reply had no verdict block"
+        gh("pr", "comment", branch, "-R", REPOS[node.repo],
+           "--body", f"Verifier unavailable ({agent}): {VERIFY_UNAVAILABLE}. The human verifies this PR.")
+        return None
+    highs = "\n".join(f"- **High** `{h.get('file')}`: {h.get('summary')}"
+                       f"{'' if h.get('review_had_it') else ' (the review missed it)'}" for h in report.get("high") or [])
+    gaps = "\n".join(f"- test gap: {g}" for g in report.get("gaps") or [])
+    gh("pr", "comment", branch, "-R", REPOS[node.repo],
+       "--body", f"Verifier ({agent}): **{report['verdict']}**\n\n{report.get('summary', '')}\n\n"
+                 f"Criteria: {report.get('criteria', '?')}\n{highs}\n{gaps}".strip())
+    return report
+
+
+def process(node, cfg):
+    wt = prepare(node)
+    state = load_state(node.id)
+    handoff_file = handoff_path(node.id)
+    set_status(node, "status:in-progress")
+    audit("run.started", node, agent=node.agent, attempts_before=state["attempts"])
+    comment(node, f"▶️ Started: {node.agent}, attempt {state['attempts'] + 1} of {cfg['max_attempts']}.")
+    note = state.get("feedback")
+    while True:
+        if state["attempts"] >= cfg["max_attempts"]:
+            return escalate(node, "attempt budget spent", note or "")
+        try:
+            allowance = budget.allowance(cfg)
+        except budget.BudgetSpent as spent:
+            raise DailySpent(str(spent))
+        state["attempts"] += 1
+        save_state(node.id, state)
+        handoff_file.unlink(missing_ok=True)
+        try:
+            run_agent(node.agent, _brief.build(node, note), wt, {**cfg, "budget_usd": allowance})
+        except Stop as stop:
+            audit("attempt", node, attempt=state["attempts"], agent=node.agent, cost_usd=LAST_COST,
+                  cost_estimated=LAST_COST_ESTIMATED or None, stopped=str(stop)[:300])
+            if isinstance(stop, QuotaHit):
+                # Not the node's fault: the attempt is given back, so a quota can't spend max_attempts.
+                state["attempts"] -= 1
+                save_state(node.id, state)
+            raise
+        if LAST_EGRESS_REFUSED:
+            # A refusal is not a failure: the agent got an error and went on. It shows up in the retry's
+            # DEAD ENDS, the posted handoff and ops/triage, where the human decides.
+            new = [h for h in LAST_EGRESS_REFUSED if h not in state.setdefault("egress_refused", [])]
+            state["egress_refused"] += new
+            if new:
+                state["dead_ends"].append(f"egress refused: {', '.join(new)} (not in ops/egress-allowlist)")
+            save_state(node.id, state)
+        text = handoff_file.read_text() if handoff_file.exists() else ""
+        audit("attempt", node, attempt=state["attempts"], agent=node.agent, cost_usd=LAST_COST,
+              cost_estimated=LAST_COST_ESTIMATED or None, status=parse_handoff(text).get("STATUS", "").split(" ")[0] or None,
+              error=LAST_AGENT_ERROR, egress_refused=LAST_EGRESS_REFUSED or None)
+        if not text and LAST_AGENT_ERROR:
+            # Retrying cannot help while the API refuses every call.
+            return escalate(node, f"the agent stopped: {LAST_AGENT_ERROR}")
+        fields = parse_handoff(text)
+        status = fields.get("STATUS", "").split(" ")[0]
+        if status == "gap":
+            post_handoff(node, text)
+            if not add_gaps(node, fields.get("GAPS", "")):
+                # The draft goes to the human, who can file it; the node is not rewritten.
+                return escalate(node, "STATUS: gap without an open gap issue; file the draft below or widen the fence",
+                                fields.get("GAPS", "")[:1500])
+            set_status(node, "status:todo")
+            audit("parked", node, behind=fields.get("GAPS", "")[:300])
+            return print(f"{node.id}: parked behind {fields.get('GAPS')}")
+        if status == "needs_human":
+            post_handoff(node, text)
+            return escalate(node, fields.get("NEXT", "decision needed"))
+        result = gate(node, wt, cfg, text, base=base_ref(cfg))
+        failures = result["failures"]
+        audit("gate", node, attempt=state["attempts"], tier=result["tier"], passed=not failures,
+              failed=sorted({f["check"] for f in failures}) or None)
+        review_note, findings = "", None
+        if not failures:
+            confirm(f"{node.id}: gate passed (tier {result['tier']}). Push and open a PR")
+            branch = sh(["git", "branch", "--show-current"], cwd=wt).stdout.strip()
+            sh(push_argv(REPOS[node.repo], branch, cfg), cwd=wt, env=gh_env(cfg))
+            existing = sh(["gh", "pr", "view", branch, "-R", REPOS[node.repo], "--json", "number"], check=False,
+                          env=gh_env(cfg))
+            if existing.returncode:
+                credit = "\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)" if node.agent == "claude" else ""
+                audit("pr.opened", node, branch=branch, tier=result["tier"])
+                gh("pr", "create", "-R", REPOS[node.repo], "--base", integration(cfg), "--head", branch, "--title", node.title,
+                   "--body", f"Closes #{node.number}\n\nTier {result['tier']}.\n\n{text}{credit}\n\n{ledger.anchor()}")
+            set_status(node, "status:review")
+            failures = wait_ci(node, branch, cfg)
+            audit("ci", node, passed=not failures, failed=[f["saw"] for f in failures] or None)
+        if not failures and result["tier"] >= 2:
+            findings = independent_review(node, wt, cfg)
+            if findings is None:
+                # The PR is built, pushed and green; a stalled reviewer must not hold it back.
+                findings = []
+                review_note = f" Independent review unavailable ({REVIEW_UNAVAILABLE}); verify it yourself."
+            high = [f for f in findings if f.get("severity") == "High"]
+            audit("review", node, available=REVIEW_UNAVAILABLE is None, findings=len(findings), high=len(high))
+            failures = [{"check": "review", "expected": "no High findings", "saw": f"{f['file']}: {f['summary']}"} for f in high]
+        report = None
+        if not failures:
+            report = verify(node, wt, cfg, findings)
+            failures, verdict_note = weigh_verdict(node, report, findings, result["tier"])
+            review_note += verdict_note
+        if not failures:
+            post_handoff(node, text)
+            why = merge_policy.why_not(result["tier"], cfg)
+            if why is None and report and report["verdict"] != "merge":
+                why = f"the verifier said {report['verdict']}"
+            if why is None and report is None:
+                why = "the verifier was unavailable"
+            if why is None:
+                gh("pr", "merge", branch, "-R", REPOS[node.repo], "--merge", "--delete-branch")
+                audit("merged", node, by="orchestrator", tier=result["tier"], into=integration(cfg))
+                return print(f"{node.id}: merged into {integration(cfg)}")
+            url = gh("pr", "view", branch, "-R", REPOS[node.repo], "--json", "url", "--jq", ".url").strip()
+            reviewed = "green and reviewed" if result["tier"] >= 2 else "green (tier 1: no independent review)"
+            escalate(node, f"Tier {result['tier']} PR is {reviewed}.{review_note} It waits for you: {why}. "
+                           f"Merge when you agree: {url}", event="ready")
+            return print(f"\n>>> {node.id} is ready for you to merge: {url}\n{'   ' + review_note + chr(10) if review_note else ''}"
+                         f"    After merging, ops/run --reconcile tidies labels and the worktree.\n")
+        key = saw_key(failures)
+        note = feedback(failures, node.block, state["dead_ends"])
+        if key in state["saws"]:
+            return escalate(node, "the same SAW came back twice", note)
+        state["saws"].append(key)
+        state["dead_ends"].append(fields.get("TRIED", "")[:300])
+        state["feedback"] = note
+        save_state(node.id, state)
+
+
+def reconcile(nodes, repo=None):
+    """Tidy up after merges: drop status labels from closed issues, remove merged worktrees.
+    With a repo, touch only that repo, so parallel runners never race on the same item."""
+    nodes = {k: n for k, n in nodes.items() if not repo or n.repo == repo}
+    for node in nodes.values():
+        stale = [l for l in node.labels if l.startswith("status:") or l == "needs:human"]
+        if node.closed and stale:
+            gh("issue", "edit", str(node.number), "-R", REPOS[node.repo],
+               *[arg for label in stale for arg in ("--remove-label", label)])
+            print(f"{node.id}: closed, removed {', '.join(stale)}")
+    for wt in sorted((ROOT / "wt").glob("*-*")):
+        repo, _, number = wt.name.partition("-")
+        node = nodes.get(f"{repo}#{number}")
+        if not node or not node.closed:
+            continue
+        checkout = lib_checkout(repo)
+        sh(["git", "fetch", "-q", "origin"], cwd=checkout)
+        branch = sh(["git", "branch", "--show-current"], cwd=wt).stdout.strip()
+        dirty = sh(["git", "status", "--porcelain"], cwd=wt).stdout.strip()
+        merged = not sh(["git", "merge-base", "--is-ancestor", "HEAD", base_ref(config())], cwd=wt,
+                        check=False).returncode
+        if dirty or not merged:
+            print(f"{node.id}: closed, but {wt} is {'dirty' if dirty else 'not merged'}; left in place")
+            continue
+        audit("merged", node, **pr_merge_info(node, branch))
+        sh(["git", "worktree", "remove", str(wt)], cwd=checkout)
+        shutil.rmtree(container.clone_path(wt), ignore_errors=True)
+        shutil.rmtree(container.CLONES / f"{wt.name}-verify", ignore_errors=True)
+        sh(["git", "branch", "-d", branch], cwd=checkout, check=False)
+        state_path(node.id).unlink(missing_ok=True)
+        handoff_path(node.id).unlink(missing_ok=True)
+        print(f"{node.id}: removed {wt}")
+
+
+def pr_merge_info(node, branch):
+    """Who merged the node's PR, and which checks were red when it merged (a pilot target: none)."""
+    try:
+        data = json.loads(gh("pr", "view", branch, "-R", REPOS[node.repo], "--json",
+                             "number,mergedBy,statusCheckRollup,reviewDecision") or "{}")
+    except (RuntimeError, ValueError) as err:
+        return {"lookup_error": str(err)[:200]}
+    red = [c.get("name") or c.get("context") for c in data.get("statusCheckRollup") or []
+           if (c.get("conclusion") or c.get("state") or "").upper() in ("FAILURE", "ERROR", "CANCELLED", "TIMED_OUT")]
+    # Without an approval, a merge into a protected branch went through the ruleset's bypass (ADR 0006).
+    return {"pr": data.get("number"), "by": (data.get("mergedBy") or {}).get("login"), "ci_red": red or None,
+            "bypass": data.get("reviewDecision") != "APPROVED"}
+
+
+def check_agent_auth():
+    """Live probe of the agent token: it reads issues, and GitHub itself refuses its pushes."""
+    ok = True
+    with tempfile.TemporaryDirectory() as tmp:
+        for repo in REPOS:
+            checkout = lib_checkout(repo)
+            env = agent_env(checkout, tmp, repo)
+            issues = subprocess.run(["gh", "issue", "list", "--limit", "1", "--json", "number"], cwd=checkout,
+                                    env=env, capture_output=True, text=True)
+            # --dry-run never writes; GitHub answers the receive-pack request with 403 before any ref moves.
+            push = subprocess.run(["git", "push", "--dry-run", "origin", "HEAD:refs/heads/agent-token-probe"],
+                                  cwd=checkout, env=env, capture_output=True, text=True)
+            read_ok = issues.returncode == 0
+            push_refused = push.returncode != 0 and "403" in push.stderr
+            print(f"{repo}: read issues {'ok' if read_ok else 'FAILED'}; "
+                  f"push {'refused by GitHub (403)' if push_refused else 'NOT refused with 403'}")
+            if not read_ok:
+                print("  " + issues.stderr.strip().replace("\n", "\n  "))
+            if not push_refused:
+                print("  " + push.stderr.strip().replace("\n", "\n  "))
+            ok = ok and read_ok and push_refused
+        status = subprocess.run(["gh", "auth", "status"], env=env, capture_output=True, text=True)
+        print((status.stdout + status.stderr).strip())  # gh masks the token itself
+    return 0 if ok else 1
+
+
+def check_sandbox(repos=REPOS):
+    """Prove the sandbox walls from inside each image (ADR 0002). PENDING walls arrive in later stages."""
+    cfg = config()
+    ok = True
+    for repo in repos:
+        try:
+            lines = container.probe(repo, cfg)
+        except container.SandboxError as err:
+            lines = [f"FAIL image: {err}"]
+        print(f"{repo}:")
+        for line in lines:
+            print(f"  {line}")
+        ok = ok and not any(line.startswith("FAIL") for line in lines)
+    return 0 if ok else 1
+
+
+def queue_held(cfg):
+    """Why no node may start now, or None: today's budget is spent (a quota pause holds only its agent)."""
+    try:
+        budget.allowance(cfg)
+    except budget.BudgetSpent as spent:
+        return f"queue held: {spent}"
+    return None
+
+
+def split_paused(ready, nodes, pauses):
+    """(startable, waiting): a node waits while its agent is paused, or every node does if the pause file
+    can't be read."""
+    waiting = [k for k in ready if nodes[k].agent in pauses or "unknown" in pauses]
+    return [k for k in ready if k not in waiting], waiting
+
+
+def describe_pauses(pauses):
+    return "; ".join(f"{agent} paused ({p.get('kind')}) until {p.get('until') or 'ops/stop --clear'}: {p.get('reason')}"
+                     for agent, p in pauses.items())
+
+
+def hand_back(node, stop, cfg):
+    """Give an interrupted node back to the queue. A quota or the daily budget pauses the queue, not the node."""
+    if isinstance(stop, QuotaHit):
+        until = budget.pause_for_quota(node.agent, str(stop), cfg)
+        next_step = (f"{node.agent} nodes resume by themselves after {until:%Y-%m-%d %H:%M %Z}; "
+                     f"`ops/stop --clear` resumes it sooner")
+        status = "paused"
+    elif isinstance(stop, DailySpent):
+        next_step = f"the queue resumes after 00:00 {cfg.get('budget_tz', 'Asia/Jakarta')}"
+        status = "paused"
+    elif STOP_FILE.exists():
+        next_step, status = "stopped by the human (ops/stop --now); add the `run` label again to restart", "needs_human"
+        drop_run_label(node)
+    else:
+        next_step, status = f"add the `run` label again, or ops/run --node {node.id}", "needs_human"
+        drop_run_label(node)
+    audit("handed_back", node, reason=str(stop)[:300], paused=status == "paused" or None,
+          by_human=STOP_FILE.exists() or None)
+    post_handoff(node, f"STATUS: {status}\nNEXT: {next_step}\nKNOWN: {stop}")
+    set_status(node, "status:todo")
+    print(f"{node.id}: handed back: {stop}")
+
+
+def main():
+    argv = sys.argv
+    if "--check-agent-auth" in argv:
+        sys.exit(check_agent_auth())
+    if "--check-sandbox" in argv:
+        sys.exit(check_sandbox())
+    only = argv[argv.index("--node") + 1] if "--node" in argv else None
+    repo = argv[argv.index("--repo") + 1] if "--repo" in argv else None
+    cfg = config()
+    if "--reconcile" in argv:
+        return reconcile(load_nodes(ttl=0), repo)
+    container.mode(cfg)
+    # Before the first node of a session, the walls must hold; otherwise nothing runs.
+    if check_sandbox([repo] if repo else list(REPOS)):
+        raise SystemExit("sandbox check failed; see above. Nothing ran.")
+    while not STOP_FILE.exists():
+        if HOLD_FILE.exists():
+            print("dispatch is on hold (ops/stop); ops/stop --resume reopens it")
+            return
+        held = queue_held(cfg)
+        if held:
+            print(held)
+            return
+        nodes = load_nodes(ttl=0)
+        reconcile(nodes, repo)
+        graph = analyze(nodes)
+        ready = [k for k in graph["ready"] if nodes[k].agent in ("claude", "opencode")]
+        ready = [k for k in ready if (k == only if only else (not repo or nodes[k].repo == repo))]
+        pauses = budget.paused()
+        ready, waiting = split_paused(ready, nodes, pauses)
+        if not ready:
+            print(describe_pauses(pauses) if waiting else "nothing ready")
+            return
+        node = nodes[ready[0]]
+        try:
+            with budget.repo_lock(node.repo):
+                confirm(f"Start {node.id}: {node.title}")
+                process(node, cfg)
+        except budget.Busy as busy:
+            # Nothing started, so nothing is handed back; the other runner owns this repo for now.
+            audit("dispatch.busy", node, reason=str(busy))
+            raise SystemExit(f"{node.id}: not started: {busy}")
+        except Stop as stop:
+            hand_back(node, stop, cfg)
+            return
+        if "--once" in argv or only:
+            return
+
+
+if __name__ == "__main__":
+    main()
