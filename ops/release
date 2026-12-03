@@ -21,6 +21,8 @@ from lib import RELEASE_BRANCH, REPOS, checkout, config, gh, integration, sh
 HOST_SCANNER = re.compile(r"^crates/zwei-host/")
 REPORT_FORMAT = re.compile(r"^crates/zwei-core/src/(lib|fingerprint)\.rs$")
 OK_RUNS = ("success", "skipped", "neutral")
+# CHANGELOG.md (the app repo's AGENTS.md): one section per release, newest first: version, date, short points.
+CHANGELOG_HEAD = re.compile(r"^## (\d+\.\d+\.\d+)\n(\d{4}-\d{2}-\d{2})\n((?:- .+\n?)+)", re.M)
 
 
 def pending_prs(repo, cfg):
@@ -32,6 +34,30 @@ def pending_prs(repo, cfg):
     prs = json.loads(gh("pr", "list", "-R", REPOS[repo], "--state", "merged", "--base", integration(cfg),
                         "--limit", "200", "--json", "number,title,headRefName,mergeCommit,mergedAt,files") or "[]")
     return sorted((p for p in prs if (p.get("mergeCommit") or {}).get("oid") in commits), key=lambda p: p["mergedAt"])
+
+
+def changelog_problem(text, released_text):
+    """None when the newest CHANGELOG section is a new version with a date and at least one point.
+    `text` is CHANGELOG.md on the integration branch, `released_text` the one in main ("" if none)."""
+    if text is None:
+        return "CHANGELOG.md is missing on the integration branch"
+    first = next((m for m in re.finditer(r"^## .*$", text, re.M)), None)
+    if not first:
+        return "CHANGELOG.md has no section"
+    head = CHANGELOG_HEAD.match(text, first.start())
+    if not head:
+        return (f"CHANGELOG.md starts with `{first.group(0)}`: rename it to the version, with the date "
+                "(YYYY-MM-DD) on the next line and one point per line")
+    if re.search(rf"^## {re.escape(head.group(1))}$", released_text or "", re.M):
+        return f"CHANGELOG.md version {head.group(1)} is already in {RELEASE_BRANCH}"
+    return None
+
+
+def changelog_texts(repo, cfg):
+    repo_dir = checkout(repo)
+    show = lambda ref: sh(["git", "show", f"{ref}:CHANGELOG.md"], cwd=repo_dir, check=False)
+    new, old = show(f"origin/{integration(cfg)}"), show(f"origin/{RELEASE_BRANCH}")
+    return (new.stdout if new.returncode == 0 else None), (old.stdout if old.returncode == 0 else "")
 
 
 def node_facts(node_id, records):
@@ -102,6 +128,7 @@ def main(argv):
     if integration(cfg) == RELEASE_BRANCH:
         raise SystemExit(f"integration_branch is {RELEASE_BRANCH}: there is nothing to release yet")
     problems = [f"CI on {integration(cfg)}: {x}" for x in ci_red(repo, cfg)]
+    problems += [p for p in [changelog_problem(*changelog_texts(repo, cfg))] if p]
     prs = pending_prs(repo, cfg)
     if not prs:
         problems.append(f"nothing in {integration(cfg)} that is not in {RELEASE_BRANCH}")

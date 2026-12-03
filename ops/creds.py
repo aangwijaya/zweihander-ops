@@ -16,9 +16,12 @@ from pathlib import Path
 OPS = Path(__file__).resolve().parent
 SYSTEMD_CREDS = os.environ.get("OPS_SYSTEMD_CREDS", "systemd-creds")
 # Every secret the orchestrator reads, and where its plain file used to live.
+# Where the plain files live before `ops/creds import`. Tests move it, so a human's real tokens in ops/env
+# never decide a test's outcome.
+ENV_DIR = Path(os.environ.get("OPS_ENV_DIR") or OPS / "env")
 NAMES = {
-    "claude-oauth-token": OPS / "env" / "claude.oauth-token",
-    "agent-gh-token": OPS / "env" / "agent.gh-token",
+    "claude-oauth-token": ENV_DIR / "claude.oauth-token",
+    "agent-gh-token": ENV_DIR / "agent.gh-token",
     "agent-app-key": None,
     "orchestrator-app-key": None,
 }

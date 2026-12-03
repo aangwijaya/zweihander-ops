@@ -262,6 +262,16 @@ class Release(Case):
         self.assertIn("REPORT_VERSION or zwei-fp-v1", text)
         self.assertIn("audit-ledger-head: seq", text)
 
+    def test_the_changelog_needs_a_new_dated_version_on_top(self):
+        release = load("release")
+        good = "# Changelog\n\n## 0.1.0\n2026-12-20\n- Code scan\n- Fix masking\n\n## 0.0.1\n2026-12-01\n- Spec\n"
+        self.assertIsNone(release.changelog_problem(good, "## 0.0.1\n2026-12-01\n- Spec\n"))
+        self.assertIn("missing", release.changelog_problem(None, ""))
+        self.assertIn("rename it to the version", release.changelog_problem("## Unreleased\n- x\n", ""))
+        self.assertIn("rename it to the version", release.changelog_problem("## 0.1.0\n- no date\n", ""))
+        self.assertIn("rename it to the version", release.changelog_problem("## 0.1.0\n2026-12-20\n", ""))
+        self.assertIn("already in main", release.changelog_problem(good, "## 0.1.0\n2026-12-20\n- Code scan\n"))
+
     def test_nothing_to_release_while_integration_is_main(self):
         release = load("release")
         release.config = lambda: {"integration_branch": "main"}
@@ -272,6 +282,7 @@ class Release(Case):
         release = load("release")
         release.config = lambda: DEV
         release.ci_red = lambda repo, cfg: ["test (failure)"]
+        release.changelog_texts = lambda repo, cfg: ("## 0.1.0\n2026-12-20\n- x\n", "")
         release.pending_prs = lambda repo, cfg: [{"number": 3, "title": "x", "headRefName": "node/3-x", "files": []}]
         opened = []
         release.gh = lambda *a: opened.append(a) or ""

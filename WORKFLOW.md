@@ -97,6 +97,13 @@ cargo test
 2. ~~Di repo `zweihander`: aturan integration test, `.gitignore`, `AGENTS.md`.~~ Sudah (`4a9d49c`). Aturan sekarang ada di `AGENTS.md`, dan `CLAUDE.md` hanya berisi `@AGENTS.md`.
 3. **Supervised run pertama** pada satu Node M1 yang kecil, lalu pilot.
 
+## Release
+
+Release adalah satu-satunya jalan ke `main` (ADR 0008):
+1. Lead agent memperbarui `CHANGELOG.md` di `dev`. Judul `## Unreleased` diganti dengan versi, tanggal (YYYY-MM-DD) ditulis di baris berikutnya, lalu poin singkat satu baris per fitur atau fix.
+2. Jalankan `ops/release zweihander` untuk memeriksa syaratnya: CI `dev` hijau, ada PR yang belum dirilis, dan CHANGELOG punya versi baru bertanggal di paling atas. Setelah itu, `ops/release zweihander --open` membuka PR Release.
+3. Human me-merge PR itu.
+
 ## Setup yang hanya bisa dilakukan Human
 
 1. ~~Buat repo GitHub `aangwijaya/zweihander-ops`, lalu push repo ini.~~ Sudah.

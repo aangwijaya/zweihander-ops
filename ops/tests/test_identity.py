@@ -142,7 +142,7 @@ class Creds(Store):
     def test_the_command_line_never_prints_a_value(self):
         source = self.tmp / "token"
         source.write_text("sk-ant-oat01-very-secret")
-        env = {**os.environ, "OPS_SYSTEMD_CREDS": creds.SYSTEMD_CREDS}
+        env = {**os.environ, "OPS_SYSTEMD_CREDS": creds.SYSTEMD_CREDS, "OPS_ENV_DIR": str(self.tmp / "env")}
         cli = lambda *a: subprocess.run([str(OPS / "creds"), *a], env=env, capture_output=True, text=True)
         imported = cli("import", "agent-gh-token", str(source), "--remove")
         self.assertEqual(imported.returncode, 0, imported.stderr)
