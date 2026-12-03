@@ -305,6 +305,23 @@ class Process(BudgetCase):
         [review] = self.events("review.run")
         self.assertEqual(review["cost_usd"], 0.4)
 
+    def test_the_review_and_the_verifier_go_to_the_agent_that_did_not_write_the_node(self):
+        seen = []
+
+        def agent(name, prompt, wt, cfg, read_only=False, verify=False):
+            seen.append((name, "verify" if verify else "review"))
+            self.run.LAST_COST = 0.1
+            return 0, '{"findings": []}'
+        self.run.run_agent = agent
+        self.run.sh = lambda cmd, cwd=None, check=True, env=None: subprocess.CompletedProcess(cmd, 0, "node/1-x\n", "")
+        cfg = {**CFG, "timeout_min": 60}
+        written_by_claude = self.node("server")  # the repo's default worker is opencode ...
+        written_by_claude.labels = ["agent:claude"]  # ... but this critical node is Opus's
+        for n in (self.node("server"), written_by_claude):
+            self.run.independent_review(n, str(self.dir), cfg)
+            self.run.verify(n, str(self.dir), cfg, [])
+        self.assertEqual(seen, [("claude", "review"), ("claude", "verify"), ("opencode", "review"), ("opencode", "verify")])
+
     def test_a_stopped_opencode_run_still_counts_what_it_spent(self):
         run = load_run()
         tmp = self.dir / "bin"

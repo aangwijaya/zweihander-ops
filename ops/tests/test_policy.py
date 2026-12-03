@@ -106,7 +106,6 @@ class MergePolicy(unittest.TestCase):
 
     def test_the_integration_branch_is_a_plain_branch_name(self):
         self.assertRegex(self.cfg["integration_branch"], r"^[a-z][a-z0-9-]*$")
-        self.assertIn(self.cfg["verifier_agent"], ("claude", "opencode"))
 
 
 class DispatchPolicy(unittest.TestCase):
@@ -152,11 +151,15 @@ class ProjectPolicy(unittest.TestCase):
         for script in ("stop", "service"):
             self.assertIn(f'"name=^{prefix}"', (OPS / script).read_text(), script)
 
-    def test_every_worker_is_reviewed_by_the_other_agent(self):
-        for repo, agent in lib.AGENTS.items():
-            self.assertIn(agent, ("claude", "opencode"), repo)
-        self.assertEqual(lib.config().get("verifier_agent"), "claude")
-        self.assertNotIn("claude", lib.AGENTS.values(), "the verifier must not grade its own model's code")
+    def test_every_worker_is_reviewed_and_verified_by_the_other_agent(self):
+        for repo in lib.REPOS:
+            for label in ([], ["agent:claude"], ["agent:opencode"]):
+                n = lib.to_node(repo, {"number": 1, "title": "t", "body": "", "state": "OPEN",
+                                       "labels": [{"name": l} for l in label], "comments": []})
+                self.assertNotEqual(lib.reviewer_of(n), lib.worker_of(n), (repo, label))
+        self.assertNotIn("verifier_agent", lib.config(), "a fixed verifier would grade its own model's nodes")
+        source = (OPS / "run").read_text()
+        self.assertEqual(source.count("reviewer_of(node)"), 2, "the review and the verifier both use reviewer_of")
 
     def test_fixture_secrets_must_say_they_are_fake(self):
         import checks

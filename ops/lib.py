@@ -17,8 +17,10 @@ STOP_FILE = OPS / "STOP"  # ops/stop --now: running nodes stop at once and nothi
 HOLD_FILE = STATE / "hold"  # ops/stop: nothing new starts; a running node finishes
 PROJECT = "zweihander"  # names the images, the sandbox network, the ledger and secret dirs, the service unit
 REPOS = {"zweihander": "aangwijaya/zweihander"}
-# One worker per repo. The reviewer and the verifier are the other agent (Claude), so nobody grades their own work.
+# The default worker per repo. A node's `agent:` label picks its worker (agent:claude for the critical,
+# tier 3 nodes); its reviewer and verifier are always the other agent (worker_of, reviewer_of).
 AGENTS = {"zweihander": "opencode"}
+OTHER_AGENT = {"claude": "opencode", "opencode": "claude"}
 # The same commands as every milestone in the app repo's CLAUDE.md.
 GREEN = {
     "zweihander": ["cargo fmt --check", "cargo clippy --all-targets -- -D warnings", "cargo test"],
@@ -37,6 +39,17 @@ def integration(cfg):
 
 def base_ref(cfg):
     return f"origin/{integration(cfg)}"
+
+
+def worker_of(node):
+    """The agent that writes the node: its `agent:` label, else the repo's default."""
+    return node.agent if node.agent in OTHER_AGENT else AGENTS[node.repo]
+
+
+def reviewer_of(node):
+    """The review and the verification go to the agent that did not write the node: nobody grades their own work,
+    and different models fail differently."""
+    return OTHER_AGENT[worker_of(node)]
 
 
 def checkout(repo):

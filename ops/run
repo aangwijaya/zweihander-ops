@@ -33,7 +33,8 @@ import merge_policy
 from checks import feedback, gate, saw_key
 from lib import (AGENT_LOGIN_KEEP, AGENTS, HANDOFF_DIR, HANDOFF_MARK, HOLD_FILE, OPS, PROXY_ENV_KEEP, REPOS, ROOT, STATE,
                  STOP_FILE, TOOLCHAIN_ENV_KEEP, analyze, config, gh, gh_env, handoff_path, load_nodes,
-                 load_state, parse_handoff, push_argv, save_state, sh, state_path, with_egress, base_ref, integration)
+                 load_state, parse_handoff, push_argv, save_state, sh, state_path, with_egress, base_ref, integration,
+                 reviewer_of)
 
 _loader = importlib.machinery.SourceFileLoader("brief", str(OPS / "brief"))
 _spec = importlib.util.spec_from_loader("brief", _loader)
@@ -406,7 +407,7 @@ def independent_review(node, wt, cfg):
     REVIEW_UNAVAILABLE = None
     diff = sh(["git", "diff", f"{base_ref(cfg)}...HEAD"], cwd=wt).stdout
     prompt = f"{(OPS / 'prompts/review.md').read_text()}\n\n## Issue\n{node.body}\n\n## Diff\n{diff}"
-    reviewer = "claude" if AGENTS[node.repo] == "opencode" else "opencode"
+    reviewer = reviewer_of(node)
     branch = sh(["git", "branch", "--show-current"], cwd=wt).stdout.strip()
     # The review gets its own, shorter budget: the work is already built, pushed and green.
     review_cfg = {**cfg, "timeout_min": cfg.get("review_timeout_min", cfg["timeout_min"])}
@@ -484,7 +485,7 @@ def verify(node, wt, cfg, findings):
         listed = "\n".join(f"- {f.get('severity')} {f.get('file')}: {f.get('summary')}" for f in findings) or "(none)"
     prompt = (f"{(OPS / 'prompts/verify.md').read_text()}\n\n## Issue\n{node.body}\n\n## Review findings\n{listed}"
               f"\n\n## Diff\n{diff}")
-    agent = cfg.get("verifier_agent", "claude")
+    agent = reviewer_of(node)  # the verifier is the reviewer's agent too, never the worker's
     branch = sh(["git", "branch", "--show-current"], cwd=wt).stdout.strip()
     verify_cfg = {**cfg, "timeout_min": cfg.get("verify_timeout_min", cfg["timeout_min"])}
     text = ""

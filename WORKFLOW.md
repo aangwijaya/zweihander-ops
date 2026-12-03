@@ -19,11 +19,13 @@ Manual operator untuk membangun Zweihander dengan metode `BLUEPRINT-ENTERPRISE.m
 | Human | `aangwijaya` | Semua. Me-merge Tier 3 dan Release ke `main` |
 | Lead agent | Claude Code interaktif di control plane ini atau di repo `zweihander` | Tool milik Human, dengan persetujuan untuk setiap aksi keluar |
 | Orchestrator | `ops/run` (Python stdlib dan `gh`) | Login `gh` Human untuk push dan PR (`github_identity: legacy`) |
-| Worker | OpenCode, `opencode-go/deepseek-v4-pro` | Hanya Sandbox, dengan token yang hanya punya akses Issues |
-| Reviewer | Claude Code, `claude-opus-5-5`, read-only | Sandbox. Semua yang ditulisnya dibuang |
-| Verifier | Claude Code, `claude-opus-5-5`, di clone tersendiri | Sandbox. Semua yang diubahnya dibuang |
+| Worker | Ditentukan label Node: `agent:opencode` (default, `opencode-go/deepseek-v4-pro`) atau `agent:claude` (`claude-opus-5-5`) | Hanya Sandbox, dengan token yang hanya punya akses Issues |
+| Reviewer | Coding Agent yang **tidak** menulis Node itu, read-only | Sandbox. Semua yang ditulisnya dibuang |
+| Verifier | Sama dengan Reviewer, di clone tersendiri | Sandbox. Semua yang diubahnya dibuang |
 
-Reviewer, Verifier, dan Lead agent memakai kuota Claude yang sama. Kalau kuota habis, Orchestrator melakukan Pause pada Claude saja. Worker tetap bisa jalan, tetapi Node-nya menunggu review.
+**Memilih label `agent:`.** Pakai `agent:opencode` untuk hampir semua Node: kesalahan Worker tertangkap compiler, `clippy`, test, dan Gate, lalu diulang dengan biaya murah, sedangkan Opus sebagai Reviewer dan Verifier menangkap yang tidak terlihat oleh alat itu. Pakai `agent:claude` hanya untuk Node yang menyentuh kode keamanan diri Zweihander atau format data (Tier 3: `safe_read`, Fingerprint, format Report, path sudo). Untuk Node seperti itu, DeepSeek yang me-review, lalu Human me-merge setelah Lead agent memeriksanya dengan `pr-verifier`. `lib.reviewer_of` dan Policy test memastikan tidak ada Coding Agent yang menilai Node-nya sendiri.
+
+Lead agent, Worker Claude, serta Reviewer dan Verifier Claude memakai kuota Claude yang sama. Kalau kuota habis, Orchestrator melakukan Pause pada Claude saja. Node `agent:opencode` tetap dikerjakan, tetapi menunggu review.
 
 ## Repo
 
@@ -43,9 +45,8 @@ integration_branch: dev
 automerge: [1]                 # Tier 2 setelah target terpenuhi (ADR 0010)
 opencode_model: opencode-go/deepseek-v4-pro   # dicek dengan `opencode models opencode-go`
 opencode_effort: high
-claude_model: claude-opus-5-5  # Reviewer dan Verifier
+claude_model: claude-opus-5-5  # Worker untuk agent:claude, Reviewer dan Verifier untuk agent:opencode
 claude_effort: medium
-verifier_agent: claude
 budget_usd: 6
 daily_budget_usd: 20
 budget_tz: Asia/Jakarta
@@ -81,7 +82,7 @@ cargo test
 
 ## Perbedaan dari talent-scout
 
-- **Satu repo app** (`lib.REPOS`), dikerjakan OpenCode. Claude menjadi Reviewer dan Verifier, jadi tidak ada model yang menilai kodenya sendiri. Kode `ops/` tetap mendukung banyak repo, dan test-nya memakai dua repo palsu (`client`, `server`) supaya jalur itu tetap teruji.
+- **Satu repo app** (`lib.REPOS`). Worker dipilih per Node lewat label `agent:`. Reviewer dan Verifier selalu Coding Agent yang lain (`lib.reviewer_of`). Di talent-scout, Reviewer dipilih per repo dan Verifier selalu Claude; itu akan membuat Node `agent:claude` dinilai oleh Claude sendiri. Kode `ops/` tetap mendukung banyak repo, dan test-nya memakai dua repo palsu (`client`, `server`) supaya jalur itu tetap teruji.
 - **Gate untuk Rust.** Bukti sebuah Node adalah integration test di `crates/<crate>/tests/*.rs` beserta fixture di `crates/<crate>/tests/fixtures/`. Keduanya diletakkan di atas commit base dan harus gagal di sana. Unit test di dalam `src/` boleh, tetapi tidak dihitung sebagai bukti, karena tidak bisa dipisahkan dari kodenya.
 - **Secret di fixture.** Zweihander adalah pemindai secret, jadi fixture-nya memang berisi nilai berbentuk secret. Gate hanya menerimanya di `crates/*/tests/fixtures/` dan kalau nilainya ditandai palsu (`EXAMPLE`, `FAKE`, `DUMMY`). Di luar fixture, tanda itu tidak berlaku.
 - **Sandbox Rust.** Image `zweihander` memakai Rust 1.98.1 (sama dengan host) plus `rustfmt`, `clippy`, target musl, dan `gcc`. `CARGO_HOME` per run ada di `/tmp`. `~/.cargo` milik host tidak pernah di-mount karena menyimpan token crates.io. `target/` tetap di worktree (disk), bukan di tmpfs.
@@ -92,16 +93,13 @@ cargo test
 ## Yang belum selesai
 
 1. **Build image dan wall check** (`ops/sandbox build`, `ops/run --check-sandbox`). Tag `rust:1.98.1-bookworm` baru akan terbukti ada saat build.
-2. **Di repo `zweihander`** (Tier 3, jadi Human yang me-merge):
-   - aturan integration test di atas masuk ke `CLAUDE.md`;
-   - `.gitignore` dengan `/target`;
-   - cek apakah OpenCode membaca `CLAUDE.md` kalau `AGENTS.md` tidak ada. Kalau tidak, tambahkan `AGENTS.md` yang isinya sama.
+2. ~~Di repo `zweihander`: aturan integration test, `.gitignore`, `AGENTS.md`.~~ Sudah (`4a9d49c`). Aturan sekarang ada di `AGENTS.md`, dan `CLAUDE.md` hanya berisi `@AGENTS.md`.
 3. **Supervised run pertama** pada satu Node M1 yang kecil, lalu pilot.
 
 ## Setup yang hanya bisa dilakukan Human
 
 1. ~~Buat repo GitHub `aangwijaya/zweihander-ops`, lalu push repo ini.~~ Sudah.
-2. Clone repo app ke dalam control plane: `git clone git@github.com:aangwijaya/zweihander.git zweihander`.
+2. ~~Clone repo app ke dalam control plane.~~ Sudah. `~/projects/zweihander` dan `zweihander-ops/zweihander` adalah dua checkout dari repo yang sama. Edit di salah satu saja, lalu push/pull, supaya tidak tertukar.
 3. Di `aangwijaya/zweihander`, jadikan `dev` sebagai default branch. Buat ruleset `prod` untuk `main` (PR dengan 1 approval dan check wajib) dan `integration` untuk `dev` (check wajib, tanpa force push).
 4. Token agent fine-grained untuk `aangwijaya/zweihander` saja, dengan akses Issues read/write dan Metadata read. Simpan tanpa echo: `mkdir -p ops/env && read -rs T && printf '%s' "$T" > ops/env/agent.gh-token && chmod 600 ops/env/agent.gh-token && unset T`.
 5. Token Claude dari `claude setup-token`, disimpan dengan cara yang sama.

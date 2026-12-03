@@ -15,7 +15,8 @@ always_allowed: [docs/LESSONS.md, Cargo.lock]
 automerge: [1]
 # Where nodes start and merge (ADR 0008). `main` changes only through a release PR the human merges.
 integration_branch: dev
-# Models. OpenCode (DeepSeek through OpenCode Go) writes the code; Claude reviews and verifies it.
+# Models. A node's `agent:` label picks who writes it: agent:opencode (DeepSeek through OpenCode Go) by default,
+# agent:claude (Opus) for the critical tier 3 nodes. The other agent always reviews and verifies (lib.reviewer_of).
 claude_model: claude-opus-5-5
 claude_effort: medium
 opencode_model: opencode-go/deepseek-v4-pro
@@ -32,7 +33,6 @@ timeout_min: 60
 # The independent review gets its own budget, and an agent is stopped after this long with no output.
 review_timeout_min: 20
 # The verifier runs after the review, in its own copy of the branch, and sabotages the tests.
-verifier_agent: claude
 verify_timeout_min: 30
 idle_min: 10
 max_attempts: 3
