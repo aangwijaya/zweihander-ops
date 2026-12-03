@@ -1,0 +1,16 @@
+# Checkout repo app dan worktree adalah git checkout terpisah
+/zweihander/
+/wt/
+
+# Secret dan state orchestrator
+.env
+.env.*
+!.env.example
+/ops/env/*
+!/ops/env/*.example
+/ops/.cache/
+/ops/.state/
+/ops/STOP
+
+*:Zone.Identifier
+__pycache__/
