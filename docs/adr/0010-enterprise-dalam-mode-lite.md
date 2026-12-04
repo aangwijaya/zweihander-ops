@@ -4,7 +4,7 @@ Control plane mengikuti `BLUEPRINT-ENTERPRISE.md` dan memakai ulang kode `ops/` 
 
 - `github_identity: legacy`: token agent fine-grained yang hanya punya akses Issues, sedangkan push dilakukan dengan login `gh` Human. GitHub Apps belum dibuat.
 - `secret_store: files`: secret disimpan sebagai file mode 600 di `ops/env/`, belum memakai `systemd-creds`.
-- Orchestrator dijalankan dari terminal (`ops/run`). `ops/service` dan Dispatch lewat label baru dipakai setelah pilot.
+- Orchestrator awalnya dijalankan dari terminal (`ops/run`). Setelah pilot Node #1 berhasil sampai merge (2026-12-04), `ops/service` dipasang sebagai service systemd user (`zweihander-ops.service`), dan Dispatch lewat label `run`.
 - `automerge: [1]` dulu. Tier 2 baru ditambahkan setelah `ops/report` menunjukkan bahwa dari sepuluh Node terakhir, rata-rata intervensi kurang dari satu per Node, tidak ada merge dengan CI merah, dan tidak ada High yang lolos. Pengalaman talent-scout di Go dan Svelte belum membuktikan apa pun untuk DeepSeek di Rust.
 
 Sandbox, Egress allowlist, Gate, Reviewer, Verifier, Audit ledger, dan Daily budget tetap dipakai penuh, karena itulah bagian yang membatasi kerusakan.

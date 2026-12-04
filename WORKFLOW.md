@@ -11,7 +11,9 @@ Manual operator untuk membangun Zweihander dengan metode `BLUEPRINT-ENTERPRISE.m
 | Build image dan wall check | Selesai: 28/28 dinding lolos; cargo fetch lewat proxy, clippy, test, dan build musl jalan di Sandbox |
 | Token agent dan Claude, supervised run pertama, pilot, Verifier | Belum |
 | `automerge: [1]` | Belum |
-| Service dan label dispatch, GitHub Apps, contract-sync | Tidak dikerjakan (ADR 0010) |
+| Pilot Node #1 | Selesai: PR #7 di-merge ke `dev` |
+| Service dan label dispatch | Aktif sejak 2026-12-04 (`zweihander-ops.service`) |
+| GitHub Apps, contract-sync | Tidak dikerjakan (ADR 0010) |
 
 ## Peran
 
@@ -19,7 +21,7 @@ Manual operator untuk membangun Zweihander dengan metode `BLUEPRINT-ENTERPRISE.m
 | --- | --- | --- |
 | Human | `aangwijaya` | Semua. Me-merge Tier 3 dan Release ke `main` |
 | Lead agent | Claude Code interaktif di control plane ini atau di repo `zweihander` | Tool milik Human, dengan persetujuan untuk setiap aksi keluar |
-| Orchestrator | `ops/run` (Python stdlib dan `gh`) | Login `gh` Human untuk push dan PR (`github_identity: legacy`) |
+| Orchestrator | `ops/service` (systemd user), yang menjalankan `ops/run` per Node (Python stdlib dan `gh`) | Login `gh` Human untuk push dan PR (`github_identity: legacy`) |
 | Worker | Ditentukan label Node: `agent:opencode` (default, `opencode-go/deepseek-v4-pro`) atau `agent:claude` (`claude-opus-5-5`) | Hanya Sandbox, dengan token yang hanya punya akses Issues |
 | Reviewer | Coding Agent yang **tidak** menulis Node itu, read-only | Sandbox. Semua yang ditulisnya dibuang |
 | Verifier | Sama dengan Reviewer, di clone tersendiri | Sandbox. Semua yang diubahnya dibuang |
@@ -96,6 +98,15 @@ cargo test
 1. ~~Build image dan wall check.~~ Sudah: `zweihander-zweihander` (3,05 GB) dan `zweihander-egress`. Semuanya, termasuk disk WSL, ada di drive D.
 2. ~~Di repo `zweihander`: aturan integration test, `.gitignore`, `AGENTS.md`.~~ Sudah (`4a9d49c`). Aturan sekarang ada di `AGENTS.md`, dan `CLAUDE.md` hanya berisi `@AGENTS.md`.
 3. **Supervised run pertama** pada satu Node M1 yang kecil, lalu pilot.
+
+## Menjalankan Node
+
+- **Normal:** tambahkan label `run` ke issue Node, dari laptop atau aplikasi GitHub di HP. Setiap 90 detik, `zweihander-ops.service` membaca GitHub, membersihkan Node yang sudah di-merge, mencoba ulang sekali Node yang terputus, lalu memulai Node siap pertama yang berlabel `run` dari akun `aangwijaya`. Label dari akun lain dicabut. Satu Node per repo.
+- **Merge:** setelah Node siap, merge PR-nya saja dan biarkan label `run` tidak terpasang. Menambahkan `run` lagi ke Node yang siap berarti PR-nya dikirim balik untuk dikerjakan ulang.
+- **Manual:** `ops/auto zweihander#N` menjalankan satu Node di tmux tanpa konfirmasi. `ops/run --node zweihander#N` (supervised) meminta `y` untuk setiap langkah keluar. Selama salah satunya memegang repo, service tidak menyentuh repo itu.
+- **Berhenti:** `ops/stop` menahan Node baru, `ops/stop --now` juga menghentikan yang sedang jalan, dan `ops/stop --resume` membukanya lagi.
+- **Memantau:** `systemctl --user status zweihander-ops`, `journalctl --user -u zweihander-ops -f`, dan `ops/.state/service-zweihander.log`.
+- Service talent-scout dan Zweihander memakai kuota Claude dan OpenCode Go yang sama, tetapi Daily budget-nya dihitung terpisah.
 
 ## Release
 
