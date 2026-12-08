@@ -1,8 +1,9 @@
 # Undo-cost tiers for the zweihander repo. ops/gate computes the tier from changed paths: any tier3 match
 # wins, all-tier1 stays tier 1, everything else is tier 2. `*` also crosses `/` (fnmatch).
 # Tier 3: agent rules, CI, the docs that are the source of truth, dependencies (supply chain), the Report and
-# Fingerprint format, Zweihander's own security code, and data verified against official docs (ADR 0010).
-tier3: [CLAUDE.md, AGENTS.md, .claude/*, .agents/*, .opencode/*, opencode.json, skills/*, skills-lock.json, .github/*, docs/SPEC.md, docs/adr/*, GLOSSARY.md, Cargo.toml, crates/*/Cargo.toml, crates/zwei-core/src/lib.rs, crates/zwei-core/src/fingerprint.rs, crates/zwei-core/src/safe_read.rs, crates/zwei-tui/src/host.rs, crates/zwei-coding-agent/rules/coding-agents.toml, crates/zwei-code/rules/NOTICE-gitleaks, LICENSE-*]
+# Fingerprint format, Zweihander's own security code, data verified against official docs (ADR 0010), and the
+# dependency allowlist in policy/ (supply chain).
+tier3: [CLAUDE.md, AGENTS.md, .claude/*, .agents/*, .opencode/*, opencode.json, skills/*, skills-lock.json, .github/*, docs/SPEC.md, docs/adr/*, GLOSSARY.md, Cargo.toml, crates/*/Cargo.toml, crates/zwei-core/src/lib.rs, crates/zwei-core/src/fingerprint.rs, crates/zwei-core/src/safe_read.rs, crates/zwei-tui/src/host.rs, crates/zwei-coding-agent/rules/coding-agents.toml, crates/zwei-code/rules/NOTICE-gitleaks, policy/*, LICENSE-*]
 tier1: [*.md, docs/*, crates/*/tests/*]
 # Files that describe behavior without having any. A change to only these and tier 1 files has nothing to
 # test first, so the gate skips the red check. Never code.
