@@ -152,14 +152,32 @@ class ProjectPolicy(unittest.TestCase):
             self.assertIn(f'"name=^{prefix}"', (OPS / script).read_text(), script)
 
     def test_every_worker_is_reviewed_and_verified_by_the_other_agent(self):
+        normal = {**lib.config(), "claude_only": "false"}
         for repo in lib.REPOS:
             for label in ([], ["agent:claude"], ["agent:opencode"]):
                 n = lib.to_node(repo, {"number": 1, "title": "t", "body": "", "state": "OPEN",
                                        "labels": [{"name": l} for l in label], "comments": []})
-                self.assertNotEqual(lib.reviewer_of(n), lib.worker_of(n), (repo, label))
+                self.assertNotEqual(lib.reviewer_of(n, normal), lib.worker_of(n), (repo, label))
+
+    def test_claude_only_reviews_with_a_different_model(self):
+        cfg = {"claude_model": "opus", "claude_only": "true", "claude_worker_model": "sonnet",
+               "claude_review_model": "opus"}
+        n = lib.to_node("zweihander", {"number": 1, "title": "t", "body": "", "state": "OPEN",
+                                       "labels": [{"name": "agent:claude"}], "comments": []})
+        self.assertEqual(lib.reviewer_of(n, cfg), "claude")
+        self.assertEqual(lib.claude_model(cfg, review=False), "sonnet")
+        self.assertEqual(lib.claude_model(cfg, review=True), "opus")
+        with self.assertRaises(ValueError):
+            lib.claude_model({**cfg, "claude_review_model": "sonnet"}, review=True)
+        # The live config, whatever its mode, never has one model grade its own work.
+        live = lib.config()
+        if live.get("claude_only") == "true":
+            self.assertNotEqual(lib.claude_model(live, False), lib.claude_model(live, True))
+        # Outside claude_only both roles use claude_model, as before.
+        self.assertEqual(lib.claude_model({"claude_model": "opus"}, review=False), "opus")
         self.assertNotIn("verifier_agent", lib.config(), "a fixed verifier would grade its own model's nodes")
         source = (OPS / "run").read_text()
-        self.assertEqual(source.count("reviewer_of(node)"), 2, "the review and the verifier both use reviewer_of")
+        self.assertEqual(source.count("reviewer_of(node, cfg)"), 2, "the review and the verifier both use reviewer_of")
 
     def test_fixture_secrets_must_say_they_are_fake(self):
         import checks

@@ -20,6 +20,12 @@ integration_branch: dev
 # agent:claude (Opus) for the critical tier 3 nodes. The other agent always reviews and verifies (lib.reviewer_of).
 claude_model: claude-opus-5-5
 claude_effort: medium
+# OpenCode is out of its weekly quota (until 2026-12-14): Claude writes and reviews every node, Sonnet as the
+# worker and Opus as the reviewer and verifier, so no model grades its own work (lib.claude_model). Set
+# claude_only to false when OpenCode is back; both models then fall back to claude_model.
+claude_only: true
+claude_worker_model: claude-sonnet-5-5
+claude_review_model: claude-opus-5-5
 opencode_model: opencode-go/deepseek-v4-pro
 # OpenCode passes effort as --variant.
 opencode_effort: high

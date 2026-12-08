@@ -34,7 +34,7 @@ from checks import feedback, gate, saw_key
 from lib import (AGENT_LOGIN_KEEP, AGENTS, HANDOFF_DIR, HANDOFF_MARK, HOLD_FILE, OPS, PROXY_ENV_KEEP, REPOS, ROOT, STATE,
                  STOP_FILE, TOOLCHAIN_ENV_KEEP, analyze, config, gh, gh_env, handoff_path, load_nodes,
                  load_state, parse_handoff, push_argv, save_state, sh, state_path, with_egress, base_ref, integration,
-                 reviewer_of)
+                 reviewer_of, claude_model)
 
 _loader = importlib.machinery.SourceFileLoader("brief", str(OPS / "brief"))
 _spec = importlib.util.spec_from_loader("brief", _loader)
@@ -193,7 +193,8 @@ def run_agent(agent, prompt, wt, cfg, read_only=False, verify=False):
     if agent == "claude":
         tools = ["Read", "Glob", "Grep"] if read_only else VERIFIER_TOOLS if verify else CLAUDE_TOOLS
         dirs = [str(HANDOFF_DIR), cargo_registry(repo)]
-        cmd = ["claude", "-p", "--model", cfg["claude_model"], "--effort", cfg["claude_effort"],
+        model = claude_model(cfg, review=read_only or verify)
+        cmd = ["claude", "-p", "--model", model, "--effort", cfg["claude_effort"],
                "--max-budget-usd", str(cfg["budget_usd"]), "--no-session-persistence", "--output-format", "json",
                "--add-dir", *dirs, "--allowedTools", *tools]
         if not read_only:
@@ -407,7 +408,7 @@ def independent_review(node, wt, cfg):
     REVIEW_UNAVAILABLE = None
     diff = sh(["git", "diff", f"{base_ref(cfg)}...HEAD"], cwd=wt).stdout
     prompt = f"{(OPS / 'prompts/review.md').read_text()}\n\n## Issue\n{node.body}\n\n## Diff\n{diff}"
-    reviewer = reviewer_of(node)
+    reviewer = reviewer_of(node, cfg)
     branch = sh(["git", "branch", "--show-current"], cwd=wt).stdout.strip()
     # The review gets its own, shorter budget: the work is already built, pushed and green.
     review_cfg = {**cfg, "timeout_min": cfg.get("review_timeout_min", cfg["timeout_min"])}
@@ -485,7 +486,7 @@ def verify(node, wt, cfg, findings):
         listed = "\n".join(f"- {f.get('severity')} {f.get('file')}: {f.get('summary')}" for f in findings) or "(none)"
     prompt = (f"{(OPS / 'prompts/verify.md').read_text()}\n\n## Issue\n{node.body}\n\n## Review findings\n{listed}"
               f"\n\n## Diff\n{diff}")
-    agent = reviewer_of(node)  # the verifier is the reviewer's agent too, never the worker's
+    agent = reviewer_of(node, cfg)  # the verifier is the reviewer's agent too, never the worker's
     branch = sh(["git", "branch", "--show-current"], cwd=wt).stdout.strip()
     verify_cfg = {**cfg, "timeout_min": cfg.get("verify_timeout_min", cfg["timeout_min"])}
     text = ""

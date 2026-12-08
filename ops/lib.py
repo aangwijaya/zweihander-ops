@@ -46,10 +46,24 @@ def worker_of(node):
     return node.agent if node.agent in OTHER_AGENT else AGENTS[node.repo]
 
 
-def reviewer_of(node):
+def reviewer_of(node, cfg=None):
     """The review and the verification go to the agent that did not write the node: nobody grades their own work,
-    and different models fail differently."""
+    and different models fail differently. With `claude_only` (OpenCode out of quota) Claude reviews Claude, but
+    with a different model than the worker (claude_models)."""
+    cfg = config() if cfg is None else cfg
+    if cfg.get("claude_only") == "true":
+        return "claude"
     return OTHER_AGENT[worker_of(node)]
+
+
+def claude_model(cfg, review):
+    """The Claude model for one run: the review model for a review or a verification, else the worker model.
+    Both fall back to `claude_model`. Under `claude_only` the two must differ, or Claude grades its own model."""
+    worker = cfg.get("claude_worker_model") or cfg["claude_model"]
+    reviewer = cfg.get("claude_review_model") or cfg["claude_model"]
+    if cfg.get("claude_only") == "true" and worker == reviewer:
+        raise ValueError("claude_only needs claude_worker_model and claude_review_model to differ")
+    return reviewer if review else worker
 
 
 def checkout(repo):
