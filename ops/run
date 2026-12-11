@@ -460,6 +460,22 @@ def weigh_verdict(node, report, findings, tier):
     return failures, f" Verifier: {report['verdict']}. {report.get('summary', '')}".rstrip()
 
 
+def small_fixes(report, findings):
+    """The verifier's `fix-small` or `rework` as notes for one more worker round; [] when it left nothing to
+    act on. The worker is cheaper than the lead agent, and it already knows the node."""
+    if not report or report["verdict"] not in ("fix-small", "rework"):
+        return []
+    items = [{"check": "review", "expected": "fixed, or KNOWN in your handoff says why it is not a bug",
+              "saw": f"{f.get('severity')} {f.get('file')}: {f.get('summary')}"} for f in findings or []]
+    items += [{"check": "test gap", "expected": "a test that fails under this sabotage", "saw": str(gap)}
+              for gap in report.get("gaps") or []]
+    if not items and not report.get("summary"):
+        return []
+    return [{"check": "verify", "saw": report.get("summary") or report["verdict"],
+             "expected": "the verifier's notes below resolved with a small change. The PR is green: keep it so. If "
+                         "a note needs a file outside the fence, skip it and say so in KNOWN; open no gap for it"}, *items]
+
+
 def parse_verdict(text):
     """The verifier's last {"verdict": ...} object, fenced or bare."""
     decoder, found = json.JSONDecoder(), None
@@ -529,6 +545,7 @@ def process(node, cfg):
     audit("run.started", node, agent=node.agent, attempts_before=state["attempts"])
     comment(node, f"▶️ Started: {node.agent}, attempt {state['attempts'] + 1} of {cfg['max_attempts']}.")
     note = state.get("feedback")
+    findings = None
     while True:
         if state["attempts"] >= cfg["max_attempts"]:
             return escalate(node, "attempt budget spent", note or "")
@@ -582,7 +599,7 @@ def process(node, cfg):
         failures = result["failures"]
         audit("gate", node, attempt=state["attempts"], tier=result["tier"], passed=not failures,
               failed=sorted({f["check"] for f in failures}) or None)
-        review_note, findings = "", None
+        review_note = ""
         if not failures:
             confirm(f"{node.id}: gate passed (tier {result['tier']}). Push and open a PR")
             branch = sh(["git", "branch", "--show-current"], cwd=wt).stdout.strip()
@@ -597,7 +614,10 @@ def process(node, cfg):
             set_status(node, "status:review")
             failures = wait_ci(node, branch, cfg)
             audit("ci", node, passed=not failures, failed=[f["saw"] for f in failures] or None)
-        if not failures and result["tier"] >= 2:
+        # After a round of small fixes the verifier checks the same findings again, without a second review.
+        # Tier 3 is always reviewed.
+        reviewed_before = state.get("fix_rounds") and findings is not None and result["tier"] < 3
+        if not failures and result["tier"] >= 2 and not reviewed_before:
             findings = independent_review(node, wt, cfg)
             if findings is None:
                 # The PR is built, pushed and green; a stalled reviewer must not hold it back.
@@ -611,7 +631,15 @@ def process(node, cfg):
             report = verify(node, wt, cfg, findings)
             failures, verdict_note = weigh_verdict(node, report, findings, result["tier"])
             review_note += verdict_note
+            if (not failures and state["attempts"] < cfg["max_attempts"]
+                    and state.get("fix_rounds", 0) < cfg.get("fix_small_rounds", 0)):
+                failures = small_fixes(report, findings)
+                if failures:
+                    state["fix_rounds"] = state.get("fix_rounds", 0) + 1
+                    audit("fix.round", node, round=state["fix_rounds"], notes=len(failures))
         if not failures:
+            state.pop("feedback", None)  # resolved: a later re-arm must not repeat it
+            save_state(node.id, state)
             post_handoff(node, text)
             why = merge_policy.why_not(result["tier"], cfg)
             if why is None and report and report["verdict"] != "merge":

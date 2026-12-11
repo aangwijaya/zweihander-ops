@@ -43,6 +43,9 @@ review_timeout_min: 20
 verify_timeout_min: 30
 idle_min: 10
 max_attempts: 3
+# How often a verifier's `fix-small` or `rework` goes back to the worker before the PR goes to the human. Each
+# round is one worker run and one verifier run, and counts as an attempt. 0 hands it to the human at once.
+fix_small_rounds: 1
 ci_wait_min: 20
 # Sandbox (ADR 0002): every agent run and every command on agent code runs in rootless Podman.
 # Rust builds are heavier than Go: 8g and 6 of the host's 12 cores.

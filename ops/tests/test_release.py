@@ -121,8 +121,8 @@ class Verdict(Case):
         self.assertEqual(merge_policy.tiers(DEV), [1, 2])
 
 
-class Process(Case):
-    """After CI and the review, the verifier decides whether a tier 1–2 node merges into dev by itself."""
+class ProcessCase(Case):
+    """One node through `process`, with every step outside it faked."""
 
     def setUp(self):
         super().setUp()
@@ -155,6 +155,10 @@ class Process(Case):
 
     def merged(self):
         return [c for c in self.calls if c[:2] == ("pr", "merge")]
+
+
+class Process(ProcessCase):
+    """After CI and the review, the verifier decides whether a tier 1–2 node merges into dev by itself."""
 
     def test_a_tier2_node_with_a_merge_verdict_merges_into_dev(self):
         self.run.process(node(), DEV)
@@ -193,6 +197,90 @@ class Process(Case):
         merge_policy.escaped_high("client#9", "x", by="human")
         self.run.process(node(), DEV)
         self.assertEqual(self.merged(), [])
+
+
+class SmallFixes(ProcessCase):
+    """`fix-small` goes back to the worker once, then to the human."""
+
+    CFG = {**DEV, "fix_small_rounds": 1}
+    SMALL = {**MERGE, "verdict": "fix-small", "gaps": ["drop the guard in x.ts"], "summary": "two lines"}
+
+    def setUp(self):
+        super().setUp()
+        run = self.run
+        self.state = run.load_state("x")
+        self.briefs, self.reviews, self.seen, self.reports = [], 0, [], [self.SMALL, MERGE]
+        run._brief = types.SimpleNamespace(build=lambda n, note: self.briefs.append(note) or "brief")
+
+        def review(n, wt, cfg):
+            self.reviews += 1
+            return [{"severity": "Medium", "file": "a.rs", "summary": "leaks"}]
+
+        def verify(n, wt, cfg, findings):
+            self.seen.append(findings)
+            return self.reports.pop(0) if len(self.reports) > 1 else self.reports[0]
+        run.independent_review, run.verify = review, verify
+
+    def test_the_worker_gets_the_notes_and_the_fixed_pr_merges(self):
+        self.run.process(node(), self.CFG)
+        self.assertEqual(len(self.briefs), 2)
+        self.assertIsNone(self.briefs[0])
+        for text in ("two lines", "Medium a.rs: leaks", "drop the guard in x.ts", "outside the fence"):
+            self.assertIn(text, self.briefs[1])
+        self.assertEqual(len(self.merged()), 1)
+        self.assertEqual(self.events("fix.round")[0]["round"], 1)
+        self.assertNotIn("feedback", self.state)
+
+    def test_only_the_verifier_looks_again_and_at_the_same_findings(self):
+        self.run.process(node(), self.CFG)
+        self.assertEqual(self.reviews, 1)
+        self.assertEqual(len(self.seen), 2)
+        self.assertEqual(self.seen[0], self.seen[1])
+
+    def test_tier3_is_reviewed_again(self):
+        self.tier = 3
+        self.run.process(node(), self.CFG)
+        self.assertEqual(self.reviews, 2)
+
+    def test_a_second_fix_small_goes_to_the_human(self):
+        self.reports = [self.SMALL]
+        self.run.process(node(), self.CFG)
+        self.assertEqual(len(self.briefs), 2)
+        self.assertEqual(self.merged(), [])
+        self.assertIn("the verifier said fix-small", self.events("ready")[0]["reason"])
+
+    def test_rework_goes_back_too(self):
+        self.reports = [{**self.SMALL, "verdict": "rework"}, MERGE]
+        self.run.process(node(), self.CFG)
+        self.assertEqual((len(self.briefs), len(self.merged())), (2, 1))
+
+    def test_blocked_goes_to_the_human(self):
+        self.reports = [{**self.SMALL, "verdict": "blocked"}]
+        self.run.process(node(), self.CFG)
+        self.assertEqual((len(self.briefs), self.merged()), (1, []))
+
+    def test_the_last_attempt_is_never_spent_on_polish(self):
+        self.run.process(node(), {**self.CFG, "max_attempts": 1})
+        self.assertEqual(len(self.briefs), 1)
+        self.assertEqual(len(self.events("ready")), 1)
+        self.assertEqual(self.events("escalated"), [])
+
+    def test_it_is_off_without_the_setting(self):
+        self.run.process(node(), DEV)
+        self.assertEqual(len(self.briefs), 1)
+
+    def test_a_restart_keeps_the_count(self):
+        self.state["fix_rounds"] = 1
+        self.run.process(node(), self.CFG)
+        self.assertEqual(len(self.briefs), 1)
+        self.assertEqual(self.reviews, 1, "a restarted run has no findings in memory, so it reviews")
+
+    def test_a_high_still_goes_back_as_a_high(self):
+        high = {**self.SMALL, "high": [{"file": "b.rs", "summary": "race", "review_had_it": True}]}
+        self.reports = [high, MERGE]
+        self.run.process(node(), self.CFG)
+        self.assertIn("no High findings", self.briefs[1])
+        self.assertEqual(self.events("fix.round"), [])
 
 
 class VerifierRun(Case):

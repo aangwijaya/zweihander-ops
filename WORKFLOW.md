@@ -20,7 +20,7 @@ Manual operator untuk membangun Zweihander dengan metode `BLUEPRINT-ENTERPRISE.m
 | Peran | Siapa | Akses |
 | --- | --- | --- |
 | Human | `aangwijaya` | Semua. Me-merge Tier 3 dan Release ke `main` |
-| Lead agent | Claude Code interaktif di control plane ini atau di repo `zweihander` | Tool milik Human, dengan persetujuan untuk setiap aksi keluar |
+| Lead agent | Claude Code interaktif di control plane ini atau di repo `zweihander`. Menulis issue dan membaca diff PR; tidak mengulang sabotase Verifier kalau putusannya `merge` | Tool milik Human, dengan persetujuan untuk setiap aksi keluar |
 | Orchestrator | `ops/service` (systemd user), yang menjalankan `ops/run` per Node (Python stdlib dan `gh`) | Login `gh` Human untuk push dan PR (`github_identity: legacy`) |
 | Worker | Ditentukan label Node: `agent:opencode` (default, `opencode-go/deepseek-v4-pro`) atau `agent:claude` (`claude-opus-5-5`) | Hanya Sandbox, dengan token yang hanya punya akses Issues |
 | Reviewer | Coding Agent yang **tidak** menulis Node itu, read-only | Sandbox. Semua yang ditulisnya dibuang |
@@ -103,6 +103,7 @@ cargo test
 
 - **Normal:** tambahkan label `run` ke issue Node, dari laptop atau aplikasi GitHub di HP. Setiap 90 detik, `zweihander-ops.service` membaca GitHub, membersihkan Node yang sudah di-merge, mencoba ulang sekali Node yang terputus, lalu memulai Node siap pertama yang berlabel `run` dari akun `aangwijaya`. Label dari akun lain dicabut. Satu Node per repo.
 - **Merge:** setelah Node siap, merge PR-nya saja dan biarkan label `run` tidak terpasang. Menambahkan `run` lagi ke Node yang siap berarti PR-nya dikirim balik untuk dikerjakan ulang.
+- **Perbaikan kecil:** putusan Verifier `fix-small` atau `rework` dikembalikan ke Worker satu kali (`fix_small_rounds`), lalu Verifier memeriksa ulang. Kalau putusannya masih bukan `merge`, PR diserahkan ke Human. Review kedua hanya untuk Tier 3.
 - **Manual:** `ops/auto zweihander#N` menjalankan satu Node di tmux tanpa konfirmasi. `ops/run --node zweihander#N` (supervised) meminta `y` untuk setiap langkah keluar. Selama salah satunya memegang repo, service tidak menyentuh repo itu.
 - **Berhenti:** `ops/stop` menahan Node baru, `ops/stop --now` juga menghentikan yang sedang jalan, dan `ops/stop --resume` membukanya lagi.
 - **Memantau:** `systemctl --user status zweihander-ops`, `journalctl --user -u zweihander-ops -f`, dan `ops/.state/service-zweihander.log`.
