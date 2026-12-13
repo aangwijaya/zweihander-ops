@@ -175,6 +175,8 @@ class ProjectPolicy(unittest.TestCase):
             self.assertNotEqual(lib.claude_model(live, False), lib.claude_model(live, True))
         # Outside claude_only both roles use claude_model, as before.
         self.assertEqual(lib.claude_model({"claude_model": "opus"}, review=False), "opus")
+        off = {**cfg, "claude_only": "false"}
+        self.assertEqual((lib.claude_model(off, False), lib.claude_model(off, True)), ("opus", "opus"))
         self.assertNotIn("verifier_agent", lib.config(), "a fixed verifier would grade its own model's nodes")
         source = (OPS / "run").read_text()
         self.assertEqual(source.count("reviewer_of(node, cfg)"), 2, "the review and the verifier both use reviewer_of")

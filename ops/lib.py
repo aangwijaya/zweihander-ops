@@ -58,7 +58,10 @@ def reviewer_of(node, cfg=None):
 
 def claude_model(cfg, review):
     """The Claude model for one run: the review model for a review or a verification, else the worker model.
-    Both fall back to `claude_model`. Under `claude_only` the two must differ, or Claude grades its own model."""
+    Both fall back to `claude_model`, and outside `claude_only` both are `claude_model`: the critical
+    agent:claude nodes are written by it. Under `claude_only` the two must differ, or Claude grades its own model."""
+    if cfg.get("claude_only") != "true":
+        return cfg["claude_model"]
     worker = cfg.get("claude_worker_model") or cfg["claude_model"]
     reviewer = cfg.get("claude_review_model") or cfg["claude_model"]
     if cfg.get("claude_only") == "true" and worker == reviewer:
