@@ -6,7 +6,12 @@ ARG NODE_IMAGE=docker.io/library/node:24.19.0-bookworm-slim
 
 FROM ${RUST_IMAGE} AS rust
 # rustfmt and clippy for the green commands; the musl target for the static zwei-host build (SPEC).
-RUN rustup component add rustfmt clippy && rustup target add x86_64-unknown-linux-musl
+# wasm32 and wasm-bindgen-cli for zwei-wasm (M6W); the CLI version must equal the crate pin.
+ARG WASM_BINDGEN_VERSION=0.2.130
+RUN rustup component add rustfmt clippy \
+ && rustup target add x86_64-unknown-linux-musl wasm32-unknown-unknown \
+ && cargo install --locked wasm-bindgen-cli --version "=${WASM_BINDGEN_VERSION}" \
+ && rm -rf /usr/local/cargo/registry /usr/local/cargo/git
 
 FROM ${NODE_IMAGE} AS base
 ARG CLAUDE_CODE_VERSION=2.1.319
@@ -28,6 +33,9 @@ FROM base AS zweihander
 RUN apt-get update \
  && apt-get install -y --no-install-recommends gcc libc6-dev make musl-tools pkg-config \
  && rm -rf /var/lib/apt/lists/*
+# TypeScript for web/ (M6W): 6.x is pure JS with no dependencies; the sandbox has no npm registry access.
+ARG TYPESCRIPT_VERSION=6.0.3
+RUN npm install -g "typescript@${TYPESCRIPT_VERSION}" && npm cache clean --force
 COPY --from=rust /usr/local/rustup /usr/local/rustup
 COPY --from=rust /usr/local/cargo/bin /usr/local/cargo/bin
 RUN chmod -R a+rX /usr/local/rustup /usr/local/cargo
