@@ -79,7 +79,7 @@ def warm(repo, cfg):
     require_image(repo)
     ensure_egress(cfg)
     checkout = lib.checkout(repo)
-    subprocess.run(["git", "fetch", "-q", "origin"], cwd=checkout, check=True)
+    lib.fetch(checkout)
     if subprocess.run(["git", "cat-file", "-e", f"origin/{lib.RELEASE_BRANCH}:Cargo.toml"], cwd=checkout,
                       capture_output=True).returncode:
         print(f"warm: {repo} main has no Cargo.toml yet; nothing to warm")

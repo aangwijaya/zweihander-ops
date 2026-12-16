@@ -113,6 +113,19 @@ def check_env():
     return {k: os.environ[k] for k in CHECK_ENV_KEEP if k in os.environ}
 
 
+# A stalled ssh to GitHub once hung `git fetch` for 40 minutes and held the whole queue (the
+# "interrupted" runs of zweihander#130, #137, #138). Keepalives drop a dead connection in about a
+# minute; FETCH_TIMEOUT caps a fetch that is still too slow. Set once, inherited by every git call.
+GIT_SSH_KEEPALIVE = "ssh -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=4"
+os.environ.setdefault("GIT_SSH_COMMAND", GIT_SSH_KEEPALIVE)
+FETCH_TIMEOUT = 300
+
+
+def fetch(checkout):
+    """`git fetch -q origin` that gives up after FETCH_TIMEOUT seconds instead of hanging."""
+    return sh(["git", "fetch", "-q", "origin"], cwd=checkout, timeout=FETCH_TIMEOUT)
+
+
 def sh(cmd, cwd=None, timeout=None, check=True, env=None):
     done = subprocess.run(cmd, cwd=cwd, shell=isinstance(cmd, str), text=True,
                           capture_output=True, timeout=timeout, env=env)

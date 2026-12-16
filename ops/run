@@ -34,7 +34,7 @@ from checks import feedback, gate, saw_key
 from lib import (AGENT_LOGIN_KEEP, AGENTS, HANDOFF_DIR, HANDOFF_MARK, HOLD_FILE, OPS, PROXY_ENV_KEEP, REPOS, ROOT, STATE,
                  STOP_FILE, TOOLCHAIN_ENV_KEEP, analyze, config, gh, gh_env, handoff_path, load_nodes,
                  load_state, parse_handoff, push_argv, save_state, sh, state_path, with_egress, base_ref, integration,
-                 reviewer_of, claude_model)
+                 reviewer_of, claude_model, FETCH_TIMEOUT)
 
 _loader = importlib.machinery.SourceFileLoader("brief", str(OPS / "brief"))
 _spec = importlib.util.spec_from_loader("brief", _loader)
@@ -293,7 +293,7 @@ def run_agent(agent, prompt, wt, cfg, read_only=False, verify=False):
 def prepare(node):
     wt = ROOT / "wt" / f"{node.repo}-{node.number}"
     checkout = lib_checkout(node.repo)
-    sh(["git", "fetch", "-q", "origin"], cwd=checkout)
+    sh(["git", "fetch", "-q", "origin"], cwd=checkout, timeout=FETCH_TIMEOUT)
     if not wt.exists():
         cfg = config()
         slug = re.sub(r"[^a-z0-9]+", "-", node.title.lower())[:30].strip("-")
@@ -682,7 +682,7 @@ def reconcile(nodes, repo=None):
         if not node or not node.closed:
             continue
         checkout = lib_checkout(repo)
-        sh(["git", "fetch", "-q", "origin"], cwd=checkout)
+        sh(["git", "fetch", "-q", "origin"], cwd=checkout, timeout=FETCH_TIMEOUT)
         branch = sh(["git", "branch", "--show-current"], cwd=wt).stdout.strip()
         dirty = sh(["git", "status", "--porcelain"], cwd=wt).stdout.strip()
         merged = not sh(["git", "merge-base", "--is-ancestor", "HEAD", base_ref(config())], cwd=wt,
